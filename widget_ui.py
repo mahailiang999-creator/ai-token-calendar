@@ -19,14 +19,20 @@ from config import IS_MACOS, IS_WINDOWS, SIZE_PRESETS, TABS, THEMES, WidgetConfi
 from data_collector import DashboardSnapshot, QuotaItem
 from formatters import build_calendar_weeks, compute_heat_level, format_tokens_cn
 
-# Win32 SetWindowPos 常量（彻底保证 Windows 置顶/取消置顶即时可靠生效）
+# Win32 SetWindowPos / 扩展样式常量（保证 Windows 置顶与整窗鼠标穿透即时可靠生效）
 _HWND_TOPMOST = -1
 _HWND_NOTOPMOST = -2
 _HWND_BOTTOM = 1
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
 _SWP_SHOWWINDOW = 0x0040
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_LAYERED = 0x00080000
+_VK_LBUTTON = 0x01
+_VK_RBUTTON = 0x02
 
 
 def _win32_set_z_order(widget: QWidget, hwnd_insert_after: int, show: bool = False) -> None:
@@ -50,6 +56,57 @@ def _win32_set_z_order(widget: QWidget, hwnd_insert_after: int, show: bool = Fal
         )
     except Exception:
         pass
+
+
+def _win32_set_click_through(widget: QWidget, enabled: bool) -> None:
+    """在 Windows 上动态切换 WS_EX_TRANSPARENT，实现无闪烁整窗鼠标点击穿透。"""
+    if not IS_WINDOWS:
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        get_style = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_style = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_style.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_style.restype = ctypes.c_ssize_t
+        set_style.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        set_style.restype = ctypes.c_ssize_t
+
+        ex_style = int(get_style(ctypes.c_void_p(hwnd), _GWL_EXSTYLE))
+        if enabled:
+            new_style = ex_style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT
+        else:
+            new_style = ex_style & ~_WS_EX_TRANSPARENT
+        if new_style != ex_style:
+            set_style(ctypes.c_void_p(hwnd), _GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                ctypes.c_void_p(hwnd),
+                None,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
+    except Exception:
+        pass
+
+
+def _is_mouse_button_down_globally() -> bool:
+    if QApplication.mouseButtons() != Qt.NoButton:
+        return True
+    if IS_WINDOWS:
+        try:
+            user32 = ctypes.windll.user32
+            return bool(
+                (user32.GetAsyncKeyState(_VK_LBUTTON) & 0x8000)
+                or (user32.GetAsyncKeyState(_VK_RBUTTON) & 0x8000)
+            )
+        except Exception:
+            pass
+    return False
 
 
 class FloatingTooltip(QWidget):
@@ -157,11 +214,17 @@ class TokenCalendarWidget(QWidget):
         self._topmost_guard.setInterval(1500)
         self._topmost_guard.timeout.connect(self._enforce_topmost_if_enabled)
 
+        # 整窗点击穿透模式下的轻量悬停追踪定时器（65ms，仅穿透开启时运行）
+        self._hover_poll_timer = QTimer(self)
+        self._hover_poll_timer.setInterval(65)
+        self._hover_poll_timer.timeout.connect(self._poll_hover_when_click_through)
+
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         self.resize(cfg.width, cfg.height)
         self.set_opacity(cfg.opacity)
         self.set_always_on_top(cfg.always_on_top, initial=True)
+        self.set_click_through(cfg.click_through, initial=True)
         self._apply_initial_position()
 
     def _scale(self) -> float:
@@ -186,6 +249,39 @@ class TokenCalendarWidget(QWidget):
         self.cfg.opacity = clamped
         self.setWindowOpacity(clamped / 100.0)
 
+    def set_locked(self, locked: bool) -> None:
+        self.cfg.locked = bool(locked)
+        if self.cfg.locked:
+            self._drag_offset = None
+        # 锁定状态切换透明空白区穿透（alpha=0 vs alpha=1），立刻重绘生效
+        self.update()
+
+    def set_click_through(self, enabled: bool, initial: bool = False) -> None:
+        self.cfg.click_through = bool(enabled)
+        if self.cfg.click_through:
+            self._drag_offset = None
+            self._hover_tab = None
+
+        if IS_WINDOWS:
+            _win32_set_click_through(self, self.cfg.click_through)
+        else:
+            pos_before = self.pos()
+            was_visible = self.isVisible()
+            self.setWindowFlag(Qt.WindowTransparentForInput, self.cfg.click_through)
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            if was_visible or not initial:
+                if not initial:
+                    self.move(pos_before)
+                self.show()
+
+        if self.cfg.click_through:
+            self._hover_poll_timer.start()
+        else:
+            self._hover_poll_timer.stop()
+            self._tooltip.hide()
+
+        self.update()
+
     def set_always_on_top(self, enabled: bool, initial: bool = False) -> None:
         self.cfg.always_on_top = bool(enabled)
         # macOS 上 Qt.Tool 面板在应用失焦时会自动隐藏，因此 macOS 使用 Qt.Window 保持桌面常驻
@@ -194,6 +290,8 @@ class TokenCalendarWidget(QWidget):
             flags |= Qt.WindowStaysOnTopHint
         else:
             flags |= Qt.WindowStaysOnBottomHint
+        if not IS_WINDOWS and self.cfg.click_through:
+            flags |= Qt.WindowTransparentForInput
 
         pos_before = self.pos()
         was_visible = self.isVisible()
@@ -212,6 +310,8 @@ class TokenCalendarWidget(QWidget):
                 _win32_set_z_order(self, _HWND_BOTTOM, show=True)
                 if not IS_WINDOWS:
                     self.lower()
+            if IS_WINDOWS and self.cfg.click_through:
+                _win32_set_click_through(self, True)
 
         if IS_WINDOWS and self.cfg.always_on_top:
             self._topmost_guard.start()
@@ -234,6 +334,8 @@ class TokenCalendarWidget(QWidget):
         else:
             _win32_set_z_order(self, _HWND_NOTOPMOST, show=False)
             _win32_set_z_order(self, _HWND_BOTTOM, show=False)
+        if IS_WINDOWS and self.cfg.click_through:
+            _win32_set_click_through(self, True)
 
     def set_size_preset(self, preset_key: str) -> None:
         if preset_key not in SIZE_PRESETS:
@@ -291,13 +393,39 @@ class TokenCalendarWidget(QWidget):
         self._weeks, self._month_labels = build_calendar_weeks()
         self.update()
 
+    def _visible_ring_keys(self) -> List[str]:
+        keys: List[str] = []
+        if self.snapshot.has_antigravity:
+            keys.extend(["gem_5h", "gem_wk", "cla_5h", "cla_wk"])
+        if self.snapshot.has_codex:
+            keys.extend(["gpt_5h", "gpt_wk"])
+        return keys
+
+    def _visible_tabs(self) -> List[Tuple[str, str]]:
+        has_ag = self.snapshot.has_antigravity
+        has_cx = self.snapshot.has_codex
+        if has_ag and has_cx:
+            return list(TABS)
+        if has_ag:
+            return [("all", "全部"), ("gem", "Gemini"), ("cla", "Claude")]
+        if has_cx:
+            return [("gpt", "ChatGPT")]
+        return [("all", "全部")]
+
+    def _effective_active_tab(self) -> str:
+        visible_ids = [tid for tid, _ in self._visible_tabs()]
+        if self.cfg.active_tab in visible_ids:
+            return self.cfg.active_tab
+        return visible_ids[0] if visible_ids else "all"
+
     def _current_heat_colors(self) -> List[QColor]:
         th = self._theme()
         empty = QColor(*th["empty_cell_rgba"])
-        if self.cfg.active_tab == "all":
+        tab = self._effective_active_tab()
+        if tab == "all":
             scale = th["all_scale"]
         else:
-            scale = th["model_heat_scales"][self.cfg.active_tab]
+            scale = th["model_heat_scales"][tab]
         return [empty] + [QColor(c) for c in scale]
 
     def _current_tab_bg(self, tab_id: str) -> QColor:
@@ -332,19 +460,25 @@ class TokenCalendarWidget(QWidget):
         sc = self._scale()
         th = self._theme()
 
-        # 背景绘制：亮色为 100% 纯透明(alpha=1 捕获点击)；暗色为精致半透圆角卡片隔绝底层窗口干扰
+        # 背景绘制：
+        # - 锁定位置时（无论亮色/暗色），所有透明空白区域严格保持 alpha=0 自动穿透底层点击
+        # - 未锁定时，在透明区填充极微弱 alpha=1 以便任意空白处都能轻松抓取拖动
         bg_color = QColor(*th["card_bg_rgba"])
         if th["is_dark"]:
-            card_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
-            path = QPainterPath()
-            path.addRoundedRect(card_rect, 14.0 * sc, 14.0 * sc)
-            p.fillPath(path, bg_color)
-            if th["card_border_rgba"]:
-                p.setPen(QPen(QColor(*th["card_border_rgba"]), 1.1))
-                p.setBrush(Qt.NoBrush)
-                p.drawPath(path)
+            if not self.cfg.locked:
+                p.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0, 1))
+            if bg_color.alpha() > 1 or not self.cfg.locked:
+                card_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+                path = QPainterPath()
+                path.addRoundedRect(card_rect, 14.0 * sc, 14.0 * sc)
+                p.fillPath(path, bg_color)
+                if th["card_border_rgba"]:
+                    p.setPen(QPen(QColor(*th["card_border_rgba"]), 1.1))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawPath(path)
         else:
-            p.fillRect(QRectF(0, 0, w, h), bg_color)
+            if not self.cfg.locked:
+                p.fillRect(QRectF(0, 0, w, h), bg_color)
 
         pad_x = (14.0 if th["is_dark"] else 11.0) * sc
         cur_y = (8.0 if th["is_dark"] else 6.0) * sc
@@ -386,13 +520,31 @@ class TokenCalendarWidget(QWidget):
         sc = self._scale()
         th = self._theme()
         ring_colors = th["ring_colors"]
-        order = ["gem_5h", "gem_wk", "cla_5h", "cla_wk", "gpt_5h", "gpt_wk"]
-        col_w = area.width() / 6.0
+        order = self._visible_ring_keys()
+        if not order:
+            p.setPen(QColor(th["text_muted"]))
+            p.setFont(self._make_font(11.0, bold=False))
+            p.drawText(
+                area,
+                Qt.AlignCenter,
+                "未检测到本机 Antigravity 或 Codex 记录（安装使用后自动同步）",
+            )
+            return
+
+        count = len(order)
+        if count <= 2:
+            # 仅单平台 2 环时保持舒适间距居中排版，不拉得过散
+            col_w = min(area.width() / 2.0, 210.0 * sc)
+            start_x = area.left() + (area.width() - col_w * count) / 2.0
+        else:
+            col_w = area.width() / float(count)
+            start_x = area.left()
+
         ring_d = 30.0 * sc
         stroke_w = 3.6 * sc
 
         for idx, key in enumerate(order):
-            cell = QRectF(area.left() + idx * col_w, area.top(), col_w - 2.0 * sc, area.height())
+            cell = QRectF(start_x + idx * col_w, area.top(), col_w - 2.0 * sc, area.height())
             self._ring_rects.append((cell, key))
 
             item = self.snapshot.quotas.get(
@@ -470,9 +622,11 @@ class TokenCalendarWidget(QWidget):
 
         p.setFont(self._make_font(11.0, bold=True))
         fm = p.fontMetrics()
+        visible_tabs = self._visible_tabs()
+        active_tab = self._effective_active_tab()
         tab_widths: List[Tuple[str, str, float]] = []
         total_w = 6.0 * sc
-        for tid, label in TABS:
+        for tid, label in visible_tabs:
             tw = fm.horizontalAdvance(label) + 18.0 * sc
             tab_widths.append((tid, label, tw))
             total_w += tw + 2.0 * sc
@@ -492,7 +646,7 @@ class TokenCalendarWidget(QWidget):
         for tid, label, tw in tab_widths:
             r = QRectF(x, pill_rect.top() + 2.5 * sc, tw, pill_rect.height() - 5.0 * sc)
             self._tab_rects[tid] = r
-            is_active = self.cfg.active_tab == tid
+            is_active = active_tab == tid
             is_hover = self._hover_tab == tid
 
             if is_active:
@@ -514,7 +668,7 @@ class TokenCalendarWidget(QWidget):
         self._cell_rects.clear()
         sc = self._scale()
         th = self._theme()
-        tab = self.cfg.active_tab
+        tab = self._effective_active_tab()
         daily = self.snapshot.daily
 
         active_vals: List[int] = []
@@ -676,14 +830,30 @@ class TokenCalendarWidget(QWidget):
             else ""
         )
 
+        model_lines: List[str] = []
+        if self.snapshot.has_antigravity or du.gem > 0 or du.cla > 0:
+            model_lines.append(
+                f"<div><span style='color:#7dd3fc;'>Gemini：</span>{format_tokens_cn(du.gem)}</div>"
+            )
+            model_lines.append(
+                f"<div><span style='color:#fdba74;'>Claude：</span>{format_tokens_cn(du.cla)}</div>"
+            )
+        if self.snapshot.has_codex or du.gpt > 0:
+            model_lines.append(
+                f"<div><span style='color:#f9a8d4;'>ChatGPT：</span>{format_tokens_cn(du.gpt)}</div>"
+            )
+        models_block = (
+            "<hr style='border:none;border-top:1px solid rgba(196,181,253,0.28);margin:4px 0;'/>"
+            + "".join(model_lines)
+            if model_lines
+            else ""
+        )
+
         return (
             f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:4px;'>{day_key}</div>"
             f"<div style='color:#c4b5fd;font-weight:700;'>总计：{format_tokens_cn(du.total)} ({du.total:,})</div>"
             f"{detail_lines}"
-            f"<hr style='border:none;border-top:1px solid rgba(196,181,253,0.28);margin:4px 0;'/>"
-            f"<div><span style='color:#7dd3fc;'>Gemini：</span>{format_tokens_cn(du.gem)}</div>"
-            f"<div><span style='color:#fdba74;'>Claude：</span>{format_tokens_cn(du.cla)}</div>"
-            f"<div><span style='color:#f9a8d4;'>ChatGPT：</span>{format_tokens_cn(du.gpt)}</div>"
+            f"{models_block}"
             f"{footer_line}"
         )
 
@@ -701,19 +871,18 @@ class TokenCalendarWidget(QWidget):
             f"<div style='color:#c4b5fd;margin-top:3px;'>上次刷新：{self.snapshot.updated_at or '--'}</div>"
         )
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        pos = event.position()
-
-        if self._drag_offset is not None and not self.cfg.locked:
-            global_pt = event.globalPosition().toPoint()
-            self.move(global_pt - self._drag_offset)
-            return
-
+    def _update_hover_at(
+        self,
+        pos: QPointF,
+        global_pos: QPoint,
+        allow_tab_hover: bool = True,
+    ) -> None:
         hit_tab = None
-        for tid, rect in self._tab_rects.items():
-            if rect.contains(pos):
-                hit_tab = tid
-                break
+        if allow_tab_hover:
+            for tid, rect in self._tab_rects.items():
+                if rect.contains(pos):
+                    hit_tab = tid
+                    break
 
         hit_date = None
         if not hit_tab:
@@ -734,35 +903,62 @@ class TokenCalendarWidget(QWidget):
         self._hover_date = hit_date
         self._hover_ring = hit_ring
 
-        if hit_tab or hit_date:
-            self.setCursor(Qt.PointingHandCursor)
-        elif not self.cfg.locked:
-            self.setCursor(Qt.OpenHandCursor)
-        else:
-            self.setCursor(Qt.ArrowCursor)
+        if allow_tab_hover:
+            if hit_tab or hit_date:
+                self.setCursor(Qt.PointingHandCursor)
+            elif not self.cfg.locked:
+                self.setCursor(Qt.OpenHandCursor)
+            else:
+                self.setCursor(Qt.ArrowCursor)
 
         if hit_date:
-            self._tooltip.show_html(
-                self._build_day_tooltip_html(hit_date),
-                QCursor.pos(),
-            )
+            self._tooltip.show_html(self._build_day_tooltip_html(hit_date), global_pos)
         elif hit_ring:
-            self._tooltip.show_html(
-                self._build_ring_tooltip_html(hit_ring),
-                QCursor.pos(),
-            )
+            self._tooltip.show_html(self._build_ring_tooltip_html(hit_ring), global_pos)
         else:
             self._tooltip.hide()
 
         if need_repaint:
             self.update()
 
-    def leaveEvent(self, event) -> None:  # noqa: N802
+    def _clear_hover(self) -> None:
+        need_repaint = (
+            self._hover_date is not None
+            or self._hover_ring is not None
+            or self._hover_tab is not None
+        )
         self._hover_date = None
         self._hover_ring = None
         self._hover_tab = None
         self._tooltip.hide()
-        self.update()
+        if need_repaint:
+            self.update()
+
+    def _poll_hover_when_click_through(self) -> None:
+        if not self.cfg.click_through or not self.isVisible():
+            return
+        if _is_mouse_button_down_globally() or QApplication.activePopupWidget() is not None:
+            self._clear_hover()
+            return
+        global_pos = QCursor.pos()
+        local_pt = self.mapFromGlobal(global_pos)
+        if not self.rect().contains(local_pt):
+            self._clear_hover()
+            return
+        self._update_hover_at(QPointF(local_pt), global_pos, allow_tab_hover=False)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        pos = event.position()
+
+        if self._drag_offset is not None and not self.cfg.locked:
+            global_pt = event.globalPosition().toPoint()
+            self.move(global_pt - self._drag_offset)
+            return
+
+        self._update_hover_at(pos, QCursor.pos(), allow_tab_hover=True)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._clear_hover()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.RightButton:

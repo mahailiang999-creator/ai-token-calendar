@@ -189,6 +189,7 @@ class TrayManager(QObject):
         on_theme_changed: Callable[[str], None],
         on_opacity_changed: Callable[[int], None],
         on_lock_toggled: Callable[[bool], None],
+        on_click_through_toggled: Callable[[bool], None],
         on_reset_pos: Callable[[], None],
         on_quit: Callable[[], None],
         parent: Optional[QObject] = None,
@@ -202,6 +203,7 @@ class TrayManager(QObject):
         self.on_theme_changed = on_theme_changed
         self.on_opacity_changed = on_opacity_changed
         self.on_lock_toggled = on_lock_toggled
+        self.on_click_through_toggled = on_click_through_toggled
         self.on_reset_pos = on_reset_pos
         self.on_quit = on_quit
 
@@ -215,12 +217,17 @@ class TrayManager(QObject):
         self.menu.aboutToShow.connect(self._sync_menu_states)
         self.menu.aboutToShow.connect(lambda m=self.menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m)))
 
-        # 右下角系统托盘右键使用的极简菜单（仅保留「退出运行」）
+        # 右下角系统托盘右键使用的极简菜单（平时仅保留「退出运行」，开启整窗穿透时动态显示「取消整窗鼠标穿透」）
         self.tray_menu = QMenu()
         self.tray_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.tray_menu.aboutToShow.connect(self._sync_tray_menu_states)
         self.tray_menu.aboutToShow.connect(
             lambda m=self.tray_menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m))
         )
+        self._act_tray_disable_ct = QAction("取消整窗鼠标穿透", self.tray_menu)
+        self._act_tray_disable_ct.triggered.connect(lambda: self._toggle_click_through(False))
+        self.tray_menu.addAction(self._act_tray_disable_ct)
+        self._act_tray_sep = self.tray_menu.addSeparator()
         act_tray_quit = QAction("退出运行", self.tray_menu)
         act_tray_quit.triggered.connect(self.on_quit)
         self.tray_menu.addAction(act_tray_quit)
@@ -232,6 +239,7 @@ class TrayManager(QObject):
         self._opacity_value_label: Optional[QLabel] = None
         self._act_topmost: Optional[QAction] = None
         self._act_lock: Optional[QAction] = None
+        self._act_click_through: Optional[QAction] = None
         self._act_auto: Optional[QAction] = None
 
         self._init_menu_items()
@@ -364,9 +372,13 @@ class TrayManager(QObject):
         act_opacity_reset.triggered.connect(lambda: self._apply_opacity_and_save(100))
         opacity_menu.addAction(act_opacity_reset)
 
-        self._act_lock = QAction("锁定位置（防误拖）", self.menu, checkable=True)
+        self._act_lock = QAction("锁定位置（防误拖 · 空白区穿透）", self.menu, checkable=True)
         self._act_lock.toggled.connect(self._toggle_lock)
         self.menu.addAction(self._act_lock)
+
+        self._act_click_through = QAction("整窗鼠标穿透（保留悬停详情）", self.menu, checkable=True)
+        self._act_click_through.toggled.connect(self._toggle_click_through)
+        self.menu.addAction(self._act_click_through)
 
         act_reset = QAction("重置到右上角默认位置", self.menu)
         act_reset.triggered.connect(self.on_reset_pos)
@@ -411,10 +423,24 @@ class TrayManager(QObject):
             self._act_lock.blockSignals(True)
             self._act_lock.setChecked(self.cfg.locked)
             self._act_lock.blockSignals(False)
+        if self._act_click_through is not None:
+            self._act_click_through.blockSignals(True)
+            self._act_click_through.setChecked(self.cfg.click_through)
+            self._act_click_through.blockSignals(False)
         if self._act_auto is not None:
             self._act_auto.blockSignals(True)
             self._act_auto.setChecked(is_autostart_enabled())
             self._act_auto.blockSignals(False)
+        self._sync_tray_menu_states()
+
+    def _sync_tray_menu_states(self) -> None:
+        is_ct = bool(self.cfg.click_through)
+        self._act_tray_disable_ct.setVisible(is_ct)
+        self._act_tray_sep.setVisible(is_ct)
+        if is_ct:
+            self.tray.setToolTip("AI Token 日历小组件（当前整窗穿透中，右键可取消穿透或退出）")
+        else:
+            self.tray.setToolTip("AI Token 日历小组件（左键显示，右键退出运行）")
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -465,6 +491,12 @@ class TrayManager(QObject):
         self.cfg.locked = checked
         save_config(self.cfg)
         self.on_lock_toggled(checked)
+
+    def _toggle_click_through(self, checked: bool) -> None:
+        self.cfg.click_through = bool(checked)
+        save_config(self.cfg)
+        self._sync_menu_states()
+        self.on_click_through_toggled(bool(checked))
 
     def _launch_agy_setup(self) -> None:
         agy_exe = find_agy_executable()

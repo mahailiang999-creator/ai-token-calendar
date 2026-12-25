@@ -153,6 +153,106 @@ class TestFormattersAndCollector(unittest.TestCase):
         self.assertTrue((RESOURCE_DIR / "assets" / "app_icon.ico").is_file())
         self.assertTrue((RESOURCE_DIR / "assets" / "app_icon.png").is_file())
         self.assertEqual(WidgetConfig().opacity, 100)
+        self.assertFalse(WidgetConfig().click_through)
+
+    def test_auto_omission_transparent_passthrough_and_click_through(self) -> None:
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from data_collector import DashboardSnapshot, DayUsage
+        from tray_manager import TrayManager
+        from widget_ui import TokenCalendarWidget
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. 自动省略未安装平台验证
+        cfg = WidgetConfig(theme="light_iris", locked=True, active_tab="gpt")
+        w = TokenCalendarWidget(cfg)
+
+        snap_ag_only = DashboardSnapshot(
+            daily={"2026-12-25": DayUsage(gem=1000, cla=500, gpt=0)},
+            has_antigravity=True,
+            has_codex=False,
+        )
+        w.update_snapshot(snap_ag_only)
+        self.assertEqual(w._visible_ring_keys(), ["gem_5h", "gem_wk", "cla_5h", "cla_wk"])
+        self.assertEqual([t[0] for t in w._visible_tabs()], ["all", "gem", "cla"])
+        self.assertEqual(w._effective_active_tab(), "all")
+        tip_ag = w._build_day_tooltip_html("2026-12-25")
+        self.assertIn("Gemini", tip_ag)
+        self.assertNotIn("ChatGPT", tip_ag)
+
+        snap_cx_only = DashboardSnapshot(
+            daily={"2026-12-25": DayUsage(gem=0, cla=0, gpt=2000)},
+            has_antigravity=False,
+            has_codex=True,
+        )
+        w.update_snapshot(snap_cx_only)
+        self.assertEqual(w._visible_ring_keys(), ["gpt_5h", "gpt_wk"])
+        self.assertEqual([t[0] for t in w._visible_tabs()], ["gpt"])
+        self.assertEqual(w._effective_active_tab(), "gpt")
+        tip_cx = w._build_day_tooltip_html("2026-12-25")
+        self.assertIn("ChatGPT", tip_cx)
+        self.assertNotIn("Gemini", tip_cx)
+
+        snap_none = DashboardSnapshot(has_antigravity=False, has_codex=False)
+        w.update_snapshot(snap_none)
+        self.assertEqual(w._visible_ring_keys(), [])
+        self.assertFalse(w.grab().isNull())
+
+        # 2. 锁定态空白区透明穿透像素验证（亮色与暗色）
+        w.update_snapshot(snap_ag_only)
+        w.set_theme("light_iris")
+        w.set_locked(True)
+        self.assertEqual(w.grab().toImage().pixelColor(0, 0).alpha(), 0)
+        w.set_locked(False)
+        self.assertEqual(w.grab().toImage().pixelColor(0, 0).alpha(), 1)
+
+        w.set_theme("dark_starlight")
+        w.set_locked(True)
+        self.assertEqual(w.grab().toImage().pixelColor(0, 0).alpha(), 0)
+        w.set_locked(False)
+        self.assertEqual(w.grab().toImage().pixelColor(0, 0).alpha(), 1)
+
+        # 3. 整窗鼠标穿透 + 悬停保活 + 托盘动态取消穿透项验证（mock save_config 避免改写用户配置）
+        with patch("tray_manager.save_config"):
+            tray = TrayManager(
+                cfg=cfg,
+                on_show_front=lambda: None,
+                on_refresh=lambda: None,
+                on_topmost_toggled=w.set_always_on_top,
+                on_size_changed=w.set_size_preset,
+                on_theme_changed=w.set_theme,
+                on_opacity_changed=w.set_opacity,
+                on_lock_toggled=w.set_locked,
+                on_click_through_toggled=w.set_click_through,
+                on_reset_pos=w.reset_to_top_right,
+                on_quit=lambda: None,
+            )
+            visible_tray_off = [
+                a.text()
+                for a in tray.tray_menu.actions()
+                if a.isVisible() and not a.isSeparator()
+            ]
+            self.assertEqual(visible_tray_off, ["退出运行"])
+            self.assertFalse(w._hover_poll_timer.isActive())
+
+            tray._toggle_click_through(True)
+            visible_tray_on = [
+                a.text()
+                for a in tray.tray_menu.actions()
+                if a.isVisible() and not a.isSeparator()
+            ]
+            self.assertEqual(visible_tray_on, ["取消整窗鼠标穿透", "退出运行"])
+            self.assertTrue(w._hover_poll_timer.isActive())
+
+            tray._toggle_click_through(False)
+            self.assertFalse(w._hover_poll_timer.isActive())
+            visible_tray_restored = [
+                a.text()
+                for a in tray.tray_menu.actions()
+                if a.isVisible() and not a.isSeparator()
+            ]
+            self.assertEqual(visible_tray_restored, ["退出运行"])
 
 
 if __name__ == "__main__":

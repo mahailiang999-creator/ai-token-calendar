@@ -57,6 +57,8 @@ class QuotaItem:
 class DashboardSnapshot:
     daily: Dict[str, DayUsage] = field(default_factory=dict)
     quotas: Dict[str, QuotaItem] = field(default_factory=dict)
+    has_antigravity: bool = True
+    has_codex: bool = True
     agy_status: str = "unknown"  # ok | missing_cli | not_logged_in | error
     agy_message: str = ""
     codex_status: str = "unknown"
@@ -687,9 +689,28 @@ class DataCollector:
         quotas["gpt_5h"] = gpt_5h
         quotas["gpt_wk"] = gpt_wk
 
+        # 自动探测本机是否安装了 Antigravity / Codex，供界面自动省略未安装平台
+        has_antigravity = bool(
+            Path(os.path.expanduser("~/.gemini/antigravity")).is_dir()
+            or ag_files
+            or ag_total_now > 0
+            or agy_cache_copy
+            or find_agy_executable() is not None
+        )
+        gpt_total_now = sum(d.gpt for d in merged.values())
+        has_codex = bool(
+            Path(os.path.expanduser("~/.codex")).is_dir()
+            or codex_files
+            or gpt_total_now > 0
+            or latest_codex_rl is not None
+            or shutil.which("codex") is not None
+        )
+
         return DashboardSnapshot(
             daily=merged,
             quotas=quotas,
+            has_antigravity=has_antigravity,
+            has_codex=has_codex,
             agy_status=agy_status,
             agy_message=agy_message,
             codex_status=codex_status,
