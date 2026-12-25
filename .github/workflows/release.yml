@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布版本号（例如 v1.0.0）"
+        description: "发布版本号（例如 v1.0.1）"
         required: true
-        default: "v1.0.0"
+        default: "v1.0.1"
 
 permissions:
   contents: write
@@ -50,7 +50,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS Installer (Apple Silicon)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -121,5 +121,10 @@ jobs:
             - **Windows (64 位安装向导)**：`AI-Token-Calendar-Setup-win64.exe`（双击一路下一步安装，可自动创建桌面快捷方式与开机自启）
             - **macOS (Apple Silicon M 系列芯片)**：`AI-Token-Calendar-macos-arm64.dmg`（双击打开后将应用拖入「应用程序」）
             - **macOS (Intel 芯片)**：`AI-Token-Calendar-macos-x86_64.dmg`
+
+            ### 本版更新亮点
+            - 新增 **25%～100% 透明度实时滑动条**（右键设置菜单直接拖动调节，支持一键恢复 100%）
+            - 修复开启「永远置顶展示」时主窗口可能遮挡右键菜单及子菜单的问题
+            - 内置 18 套精选亮/暗主题与全新镂空三模型额度环图标，全面支持 Windows 与 macOS
 
             > 首次打开若遇到系统未签名提示：Windows 请点击 **更多信息 → 仍要运行**；macOS 请右键应用选择 **打开**（或在终端执行 `xattr -cr /Applications/AITokenCalendar.app`）。
