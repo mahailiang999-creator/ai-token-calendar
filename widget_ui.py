@@ -160,6 +160,7 @@ class TokenCalendarWidget(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         self.resize(cfg.width, cfg.height)
+        self.set_opacity(cfg.opacity)
         self.set_always_on_top(cfg.always_on_top, initial=True)
         self._apply_initial_position()
 
@@ -179,6 +180,11 @@ class TokenCalendarWidget(QWidget):
             self.cfg.theme = theme_key
             self._sync_tooltip_theme()
             self.update()
+
+    def set_opacity(self, percent: int) -> None:
+        clamped = max(25, min(100, int(percent)))
+        self.cfg.opacity = clamped
+        self.setWindowOpacity(clamped / 100.0)
 
     def set_always_on_top(self, enabled: bool, initial: bool = False) -> None:
         self.cfg.always_on_top = bool(enabled)
@@ -213,7 +219,12 @@ class TokenCalendarWidget(QWidget):
             self._topmost_guard.stop()
 
     def _enforce_topmost_if_enabled(self) -> None:
-        if self.cfg.always_on_top and self.isVisible() and self._drag_offset is None:
+        if (
+            self.cfg.always_on_top
+            and self.isVisible()
+            and self._drag_offset is None
+            and QApplication.activePopupWidget() is None
+        ):
             _win32_set_z_order(self, _HWND_TOPMOST, show=False)
 
     def showEvent(self, event) -> None:  # noqa: N802

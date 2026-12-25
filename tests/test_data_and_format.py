@@ -152,6 +152,7 @@ class TestFormattersAndCollector(unittest.TestCase):
         self.assertEqual(CONFIG_FILE.parent.name, "AITokenCalendar")
         self.assertTrue((RESOURCE_DIR / "assets" / "app_icon.ico").is_file())
         self.assertTrue((RESOURCE_DIR / "assets" / "app_icon.png").is_file())
+        self.assertEqual(WidgetConfig().opacity, 100)
 
 
 if __name__ == "__main__":

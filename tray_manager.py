@@ -7,9 +7,17 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import QObject, QPoint, Qt
+from PySide6.QtCore import QObject, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QSlider,
+    QSystemTrayIcon,
+    QWidget,
+    QWidgetAction,
+)
 
 from config import (
     APP_DIR,
@@ -25,9 +33,36 @@ from config import (
 from data_collector import find_agy_executable
 
 if IS_WINDOWS:
+    import ctypes
     import winreg
 else:
+    ctypes = None  # type: ignore[assignment]
     winreg = None  # type: ignore[assignment]
+
+_HWND_TOPMOST = -1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+
+
+def _ensure_menu_topmost(menu: QMenu) -> None:
+    """确保右键菜单与二级子菜单始终高于永远置顶的主窗口。"""
+    if not IS_WINDOWS or ctypes is None:
+        return
+    try:
+        hwnd = int(menu.winId())
+        if hwnd:
+            ctypes.windll.user32.SetWindowPos(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_void_p(_HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+            )
+    except Exception:
+        pass
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "AITokenCalendarWidget"
@@ -152,6 +187,7 @@ class TrayManager(QObject):
         on_topmost_toggled: Callable[[bool], None],
         on_size_changed: Callable[[str], None],
         on_theme_changed: Callable[[str], None],
+        on_opacity_changed: Callable[[int], None],
         on_lock_toggled: Callable[[bool], None],
         on_reset_pos: Callable[[], None],
         on_quit: Callable[[], None],
@@ -164,6 +200,7 @@ class TrayManager(QObject):
         self.on_topmost_toggled = on_topmost_toggled
         self.on_size_changed = on_size_changed
         self.on_theme_changed = on_theme_changed
+        self.on_opacity_changed = on_opacity_changed
         self.on_lock_toggled = on_lock_toggled
         self.on_reset_pos = on_reset_pos
         self.on_quit = on_quit
@@ -172,18 +209,27 @@ class TrayManager(QObject):
         self.tray = QSystemTrayIcon(self.icon, self)
         self.tray.setToolTip("AI Token 日历小组件（左键显示，右键退出运行）")
 
-        # 小组件右键使用的完整设置菜单
+        # 小组件右键使用的完整设置菜单（强制置顶，避免被“永远置顶”的主窗口遮挡）
         self.menu = QMenu()
+        self.menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.menu.aboutToShow.connect(self._sync_menu_states)
+        self.menu.aboutToShow.connect(lambda m=self.menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m)))
 
         # 右下角系统托盘右键使用的极简菜单（仅保留「退出运行」）
         self.tray_menu = QMenu()
+        self.tray_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.tray_menu.aboutToShow.connect(
+            lambda m=self.tray_menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m))
+        )
         act_tray_quit = QAction("退出运行", self.tray_menu)
         act_tray_quit.triggered.connect(self.on_quit)
         self.tray_menu.addAction(act_tray_quit)
 
         self._theme_actions: dict[str, QAction] = {}
         self._size_actions: dict[str, QAction] = {}
+        self._opacity_menu: Optional[QMenu] = None
+        self._opacity_slider: Optional[QSlider] = None
+        self._opacity_value_label: Optional[QLabel] = None
         self._act_topmost: Optional[QAction] = None
         self._act_lock: Optional[QAction] = None
         self._act_auto: Optional[QAction] = None
@@ -210,6 +256,10 @@ class TrayManager(QObject):
 
         # 统一「主题」菜单：先列（亮）系，分隔线后列（暗）系
         theme_menu = self.menu.addMenu("主题")
+        theme_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        theme_menu.aboutToShow.connect(
+            lambda m=theme_menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m))
+        )
         theme_group = QActionGroup(theme_menu)
         theme_group.setExclusive(True)
         light_keys = [k for k, v in THEMES.items() if not v["is_dark"]]
@@ -233,6 +283,10 @@ class TrayManager(QObject):
 
         # 组件尺寸三档切换
         size_menu = self.menu.addMenu("组件尺寸")
+        size_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        size_menu.aboutToShow.connect(
+            lambda m=size_menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m))
+        )
         size_group = QActionGroup(size_menu)
         size_group.setExclusive(True)
         for key, (label, _, _) in SIZE_PRESETS.items():
@@ -241,6 +295,74 @@ class TrayManager(QObject):
             size_group.addAction(act)
             size_menu.addAction(act)
             self._size_actions[key] = act
+
+        # 透明度实时滑动条菜单（25% ~ 100%，实时生效 + 一键恢复 100%）
+        opacity_menu = self.menu.addMenu(f"透明度（{self.cfg.opacity}%）")
+        opacity_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        opacity_menu.aboutToShow.connect(
+            lambda m=opacity_menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m))
+        )
+        self._opacity_menu = opacity_menu
+
+        slider_holder = QWidget(opacity_menu)
+        slider_layout = QHBoxLayout(slider_holder)
+        slider_layout.setContentsMargins(12, 8, 12, 8)
+        slider_layout.setSpacing(10)
+
+        slider = QSlider(Qt.Horizontal, slider_holder)
+        slider.setRange(25, 100)
+        slider.setSingleStep(1)
+        slider.setPageStep(5)
+        slider.setFixedWidth(148)
+        slider.setValue(self.cfg.opacity)
+        slider.setStyleSheet(
+            """
+            QSlider::groove:horizontal {
+                height: 5px;
+                border-radius: 2px;
+                background: rgba(148, 163, 184, 0.35);
+            }
+            QSlider::sub-page:horizontal {
+                height: 5px;
+                border-radius: 2px;
+                background: #8b5cf6;
+            }
+            QSlider::handle:horizontal {
+                width: 14px;
+                height: 14px;
+                margin: -5px 0;
+                border-radius: 7px;
+                background: #f8fafc;
+                border: 2px solid #7c3aed;
+            }
+            QSlider::handle:horizontal:hover {
+                background: #ffffff;
+                border: 2px solid #a78bfa;
+            }
+            """
+        )
+
+        val_label = QLabel(f"{self.cfg.opacity}%", slider_holder)
+        val_label.setFixedWidth(38)
+        val_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        val_label.setStyleSheet("font-weight: 600; font-family: Consolas, Menlo, monospace;")
+
+        slider.valueChanged.connect(self._on_opacity_slider_changed)
+        slider.sliderReleased.connect(self._on_opacity_slider_released)
+
+        slider_layout.addWidget(slider)
+        slider_layout.addWidget(val_label)
+        self._opacity_slider = slider
+        self._opacity_value_label = val_label
+
+        slider_action = QWidgetAction(opacity_menu)
+        slider_action.setDefaultWidget(slider_holder)
+        opacity_menu.addAction(slider_action)
+
+        opacity_menu.addSeparator()
+        act_opacity_reset = QAction("恢复 100%（默认）", opacity_menu)
+        act_opacity_reset.triggered.connect(lambda: self._apply_opacity_and_save(100))
+        opacity_menu.addAction(act_opacity_reset)
 
         self._act_lock = QAction("锁定位置（防误拖）", self.menu, checkable=True)
         self._act_lock.toggled.connect(self._toggle_lock)
@@ -277,6 +399,14 @@ class TrayManager(QObject):
             act.setChecked(self.cfg.theme == k)
         for k, act in self._size_actions.items():
             act.setChecked(self.cfg.size_preset == k)
+        if self._opacity_menu is not None:
+            self._opacity_menu.setTitle(f"透明度（{self.cfg.opacity}%）")
+        if self._opacity_slider is not None:
+            self._opacity_slider.blockSignals(True)
+            self._opacity_slider.setValue(self.cfg.opacity)
+            self._opacity_slider.blockSignals(False)
+        if self._opacity_value_label is not None:
+            self._opacity_value_label.setText(f"{self.cfg.opacity}%")
         if self._act_lock is not None:
             self._act_lock.blockSignals(True)
             self._act_lock.setChecked(self.cfg.locked)
@@ -307,6 +437,29 @@ class TrayManager(QObject):
         self.cfg.theme = key
         save_config(self.cfg)
         self.on_theme_changed(key)
+
+    def _on_opacity_slider_changed(self, value: int) -> None:
+        clamped = max(25, min(100, int(value)))
+        self.cfg.opacity = clamped
+        if self._opacity_value_label is not None:
+            self._opacity_value_label.setText(f"{clamped}%")
+        if self._opacity_menu is not None:
+            self._opacity_menu.setTitle(f"透明度（{clamped}%）")
+        self.on_opacity_changed(clamped)
+        # 点击滑轨跳转（非拖拽）时也要立即持久化
+        if self._opacity_slider is None or not self._opacity_slider.isSliderDown():
+            save_config(self.cfg)
+
+    def _on_opacity_slider_released(self) -> None:
+        save_config(self.cfg)
+
+    def _apply_opacity_and_save(self, value: int) -> None:
+        clamped = max(25, min(100, int(value)))
+        if self._opacity_slider is not None:
+            self._opacity_slider.setValue(clamped)
+        else:
+            self._on_opacity_slider_changed(clamped)
+        save_config(self.cfg)
 
     def _toggle_lock(self, checked: bool) -> None:
         self.cfg.locked = checked

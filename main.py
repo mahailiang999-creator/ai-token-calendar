@@ -65,6 +65,7 @@ class WidgetController(QObject):
             on_topmost_toggled=self.widget.set_always_on_top,
             on_size_changed=self.widget.set_size_preset,
             on_theme_changed=self.widget.set_theme,
+            on_opacity_changed=self.widget.set_opacity,
             on_lock_toggled=self._on_lock_toggled,
             on_reset_pos=self.widget.reset_to_top_right,
             on_quit=self._quit,

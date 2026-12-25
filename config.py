@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 APP_NAME = "AI Token Calendar"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
@@ -330,6 +330,7 @@ class WidgetConfig:
     height: int = 278
     active_tab: str = "all"
     theme: str = "light_iris"
+    opacity: int = 100  # 整体不透明度百分比（25~100）
     always_on_top: bool = False
     locked: bool = False
     local_refresh_sec: int = 5
@@ -369,6 +370,7 @@ def load_config() -> WidgetConfig:
             cfg.local_refresh_sec = 5
             cfg.quota_refresh_sec = 45
         cfg.always_on_top = bool(cfg.always_on_top)
+        cfg.opacity = max(25, min(100, int(cfg.opacity)))
         cfg.local_refresh_sec = max(3, min(60, int(cfg.local_refresh_sec)))
         cfg.quota_refresh_sec = max(20, min(600, int(cfg.quota_refresh_sec)))
         cfg.width = max(560, min(1200, int(cfg.width)))
