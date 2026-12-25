@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import ctypes
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtWidgets import QApplication
+
+from config import IS_WINDOWS, load_config, save_config
+from data_collector import DashboardSnapshot, DataCollector
+from tray_manager import TrayManager, load_app_icon
+from widget_ui import TokenCalendarWidget
+
+
+class LocalRefreshWorker(QThread):
+    """独立轻量线程：每 5 秒增量扫描 Antigravity 与 Codex 本地日志（毫秒级，不阻塞网络）。"""
+
+    finished_snapshot = Signal(object)
+
+    def __init__(self, collector: DataCollector) -> None:
+        super().__init__()
+        self.collector = collector
+
+    def run(self) -> None:
+        snap = self.collector.collect(include_agy_cli=False)
+        self.finished_snapshot.emit(snap)
+
+
+class AgyQuotaWorker(QThread):
+    """独立网络线程：静默拉取 `agy usage --json`（带自动重试），完成后立即推送最新快照。"""
+
+    finished_result = Signal(object, bool)
+
+    def __init__(self, collector: DataCollector) -> None:
+        super().__init__()
+        self.collector = collector
+
+    def run(self) -> None:
+        ok = self.collector.refresh_agy_quotas()
+        snap = self.collector.collect(include_agy_cli=False)
+        self.finished_result.emit(snap, ok)
+
+
+class WidgetController(QObject):
+    def __init__(self, app: QApplication) -> None:
+        super().__init__()
+        self.app = app
+        self.cfg = load_config()
+        self.collector = DataCollector()
+        self.widget = TokenCalendarWidget(self.cfg)
+
+        self._local_worker: LocalRefreshWorker | None = None
+        self._agy_worker: AgyQuotaWorker | None = None
+        self._pending_agy_refresh: bool = False
+
+        self.widget.tab_changed.connect(self._on_tab_changed)
+        self.widget.position_changed.connect(self._on_position_changed)
+
+        self.tray = TrayManager(
+            cfg=self.cfg,
+            on_show_front=self._show_widget_briefly,
+            on_refresh=self._manual_refresh_all,
+            on_topmost_toggled=self.widget.set_always_on_top,
+            on_size_changed=self.widget.set_size_preset,
+            on_theme_changed=self.widget.set_theme,
+            on_lock_toggled=self._on_lock_toggled,
+            on_reset_pos=self.widget.reset_to_top_right,
+            on_quit=self._quit,
+            parent=self,
+        )
+        self.widget.context_menu_requested.connect(self.tray.popup_at)
+
+        # 1. 本地增量刷新定时器（默认每 5 秒：Token 日历 + Codex 额度实时更新）
+        self._local_timer = QTimer(self)
+        self._local_timer.setInterval(max(3, self.cfg.local_refresh_sec) * 1000)
+        self._local_timer.timeout.connect(self.trigger_local_refresh)
+        self._local_timer.start()
+
+        # 2. Antigravity 官方 CLI 额度保底刷新定时器（默认每 45 秒）
+        self._quota_timer = QTimer(self)
+        self._quota_timer.setInterval(max(20, self.cfg.quota_refresh_sec) * 1000)
+        self._quota_timer.timeout.connect(self.trigger_agy_refresh)
+        self._quota_timer.start()
+
+        # 3. 事件防抖定时器：检测到 Antigravity 新对话消耗后 2 秒立刻拉取最新额度
+        self._agy_debounce = QTimer(self)
+        self._agy_debounce.setSingleShot(True)
+        self._agy_debounce.setInterval(2000)
+        self._agy_debounce.timeout.connect(self.trigger_agy_refresh)
+
+        # 4. 网络波动快速重试定时器（15 秒后重试）
+        self._agy_retry_timer = QTimer(self)
+        self._agy_retry_timer.setSingleShot(True)
+        self._agy_retry_timer.setInterval(15000)
+        self._agy_retry_timer.timeout.connect(self.trigger_agy_refresh)
+
+        self.widget.show()
+        # 启动后双线齐发：本地数据秒出，同时异步拉取 agy 额度
+        self.trigger_local_refresh()
+        self.trigger_agy_refresh()
+
+    def _manual_refresh_all(self) -> None:
+        self.trigger_local_refresh()
+        self.trigger_agy_refresh()
+
+    def trigger_local_refresh(self) -> None:
+        if self._local_worker is not None:
+            return
+        worker = LocalRefreshWorker(self.collector)
+        worker.finished_snapshot.connect(self._on_local_snapshot)
+        worker.finished.connect(lambda w=worker: self._on_local_finished(w))
+        self._local_worker = worker
+        worker.start()
+
+    def trigger_agy_refresh(self) -> None:
+        if self._agy_worker is not None:
+            # 不丢弃请求：标记待补跑，等当前请求完成后立刻再拉一次最新额度
+            self._pending_agy_refresh = True
+            return
+        self._pending_agy_refresh = False
+        worker = AgyQuotaWorker(self.collector)
+        worker.finished_result.connect(self._on_agy_result)
+        worker.finished.connect(lambda w=worker: self._on_agy_finished(w))
+        self._agy_worker = worker
+        worker.start()
+
+    def _on_local_snapshot(self, snap: DashboardSnapshot) -> None:
+        self.widget.update_snapshot(snap)
+        # 检测到 Antigravity 新对话消耗或刚过重置时间点，2 秒防抖后自动刷新 4 环
+        if snap.ag_activity_changed and not self._agy_debounce.isActive():
+            self._agy_debounce.start()
+
+    def _on_local_finished(self, worker: LocalRefreshWorker) -> None:
+        if self._local_worker is worker:
+            self._local_worker = None
+        worker.deleteLater()
+
+    def _on_agy_result(self, snap: DashboardSnapshot, ok: bool) -> None:
+        self.widget.update_snapshot(snap)
+        if not ok and snap.agy_needs_retry:
+            self._agy_retry_timer.start()
+        else:
+            self._agy_retry_timer.stop()
+
+    def _on_agy_finished(self, worker: AgyQuotaWorker) -> None:
+        if self._agy_worker is worker:
+            self._agy_worker = None
+        worker.deleteLater()
+        if self._pending_agy_refresh:
+            self._pending_agy_refresh = False
+            self.trigger_agy_refresh()
+
+    def _show_widget_briefly(self) -> None:
+        self.widget.show()
+        self.widget.raise_()
+        self.widget.activateWindow()
+
+    def _on_tab_changed(self, tab_id: str) -> None:
+        self.cfg.active_tab = tab_id
+        save_config(self.cfg)
+
+    def _on_position_changed(self, x: int, y: int) -> None:
+        self.cfg.x, self.cfg.y = x, y
+        save_config(self.cfg)
+
+    def _on_lock_toggled(self, locked: bool) -> None:
+        self.cfg.locked = locked
+        save_config(self.cfg)
+
+    def _quit(self) -> None:
+        save_config(self.cfg)
+        self.tray.tray.hide()
+        self.widget.close()
+        self.app.quit()
+
+
+def acquire_single_instance_lock() -> Any:
+    """跨平台单实例保护（Windows 使用命名 Mutex，macOS/Linux 使用 fcntl 文件锁）。"""
+    if IS_WINDOWS:
+        mutex_name = "Global\\AITokenCalendarWidget_SingleInstance"
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, mutex_name)
+        last_err = kernel32.GetLastError()
+        if last_err == 183:  # ERROR_ALREADY_EXISTS
+            return None
+        return handle
+
+    try:
+        import fcntl
+
+        lock_path = Path(tempfile.gettempdir()) / "ai_token_calendar_widget.lock"
+        lock_fp = open(lock_path, "w", encoding="utf-8")
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_fp
+    except OSError:
+        return None
+    except Exception:
+        return True
+
+
+def main() -> int:
+    instance_lock = acquire_single_instance_lock()
+    if instance_lock is None:
+        return 0
+
+    if IS_WINDOWS:
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "AITokenCalendar.DesktopWidget"
+            )
+        except Exception:
+            pass
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName("AI Token 日历小组件")
+    app.setWindowIcon(load_app_icon())
+
+    controller = WidgetController(app)
+    app._controller = controller  # type: ignore[attr-defined]
+    app._instance_lock = instance_lock  # type: ignore[attr-defined]
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

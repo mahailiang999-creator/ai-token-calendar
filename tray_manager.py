@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import plistlib
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, List, Optional
+
+from PySide6.QtCore import QObject, QPoint, Qt
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+from config import (
+    APP_DIR,
+    IS_FROZEN,
+    IS_MACOS,
+    IS_WINDOWS,
+    RESOURCE_DIR,
+    SIZE_PRESETS,
+    THEMES,
+    WidgetConfig,
+    save_config,
+)
+from data_collector import find_agy_executable
+
+if IS_WINDOWS:
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
+
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "AITokenCalendarWidget"
+MACOS_LAUNCH_AGENT_LABEL = "com.aitokencalendar.widget"
+MACOS_LAUNCH_AGENT_PLIST = (
+    Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LAUNCH_AGENT_LABEL}.plist"
+)
+ICON_ICO_PATH = RESOURCE_DIR / "assets" / "app_icon.ico"
+ICON_PNG_PATH = RESOURCE_DIR / "assets" / "app_icon.png"
+
+
+def _get_macos_program_arguments() -> List[str]:
+    if IS_FROZEN:
+        return [str(Path(sys.executable).resolve())]
+    return [str(Path(sys.executable).resolve()), str((APP_DIR / "main.py").resolve())]
+
+
+def is_autostart_enabled() -> bool:
+    if IS_WINDOWS and winreg is not None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+                return bool(val)
+        except OSError:
+            return False
+    if IS_MACOS:
+        return MACOS_LAUNCH_AGENT_PLIST.is_file()
+    return False
+
+
+def get_autostart_command() -> str:
+    if IS_WINDOWS:
+        if IS_FROZEN:
+            return f'"{Path(sys.executable).resolve()}"'
+        vbs_path = APP_DIR / "启动小组件.vbs"
+        return f'wscript.exe "{vbs_path}"'
+    return " ".join(shlex.quote(arg) for arg in _get_macos_program_arguments())
+
+
+def set_autostart_enabled(enabled: bool) -> None:
+    if IS_WINDOWS and winreg is not None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                if enabled:
+                    winreg.SetValueEx(
+                        key,
+                        AUTOSTART_VALUE_NAME,
+                        0,
+                        winreg.REG_SZ,
+                        get_autostart_command(),
+                    )
+                else:
+                    try:
+                        winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                    except FileNotFoundError:
+                        pass
+        except OSError:
+            pass
+        return
+
+    if IS_MACOS:
+        try:
+            if enabled:
+                MACOS_LAUNCH_AGENT_PLIST.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "Label": MACOS_LAUNCH_AGENT_LABEL,
+                    "ProgramArguments": _get_macos_program_arguments(),
+                    "WorkingDirectory": str(APP_DIR),
+                    "RunAtLoad": True,
+                    "KeepAlive": False,
+                }
+                with open(MACOS_LAUNCH_AGENT_PLIST, "wb") as fp:
+                    plistlib.dump(payload, fp)
+            else:
+                if MACOS_LAUNCH_AGENT_PLIST.exists():
+                    MACOS_LAUNCH_AGENT_PLIST.unlink()
+        except OSError:
+            pass
+
+
+def load_app_icon() -> QIcon:
+    """按平台优先加载高清图标（Windows 优先 ICO，macOS 优先 PNG），缺失时使用矢量兜底。"""
+    candidates = [ICON_PNG_PATH, ICON_ICO_PATH] if IS_MACOS else [ICON_ICO_PATH, ICON_PNG_PATH]
+    for path in candidates:
+        if path.is_file():
+            icon = QIcon(str(path))
+            if not icon.isNull():
+                return icon
+
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setBrush(QColor("#21143b"))
+    p.setPen(QColor("#c4b5fd"))
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+    p.setPen(Qt.NoPen)
+    for x, y, col in [
+        (14, 14, "#8b5cf6"),
+        (34, 14, "#0ea5e9"),
+        (14, 34, "#f97316"),
+        (34, 34, "#ec4899"),
+    ]:
+        p.setBrush(QColor(col))
+        p.drawRoundedRect(x, y, 16, 16, 4, 4)
+    p.end()
+    return QIcon(pix)
+
+
+class TrayManager(QObject):
+    """管理系统托盘图标（右键仅保留退出运行）与小组件右键设置菜单。"""
+
+    def __init__(
+        self,
+        cfg: WidgetConfig,
+        on_show_front: Callable[[], None],
+        on_refresh: Callable[[], None],
+        on_topmost_toggled: Callable[[bool], None],
+        on_size_changed: Callable[[str], None],
+        on_theme_changed: Callable[[str], None],
+        on_lock_toggled: Callable[[bool], None],
+        on_reset_pos: Callable[[], None],
+        on_quit: Callable[[], None],
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.cfg = cfg
+        self.on_show_front = on_show_front
+        self.on_refresh = on_refresh
+        self.on_topmost_toggled = on_topmost_toggled
+        self.on_size_changed = on_size_changed
+        self.on_theme_changed = on_theme_changed
+        self.on_lock_toggled = on_lock_toggled
+        self.on_reset_pos = on_reset_pos
+        self.on_quit = on_quit
+
+        self.icon = load_app_icon()
+        self.tray = QSystemTrayIcon(self.icon, self)
+        self.tray.setToolTip("AI Token 日历小组件（左键显示，右键退出运行）")
+
+        # 小组件右键使用的完整设置菜单
+        self.menu = QMenu()
+        self.menu.aboutToShow.connect(self._sync_menu_states)
+
+        # 右下角系统托盘右键使用的极简菜单（仅保留「退出运行」）
+        self.tray_menu = QMenu()
+        act_tray_quit = QAction("退出运行", self.tray_menu)
+        act_tray_quit.triggered.connect(self.on_quit)
+        self.tray_menu.addAction(act_tray_quit)
+
+        self._theme_actions: dict[str, QAction] = {}
+        self._size_actions: dict[str, QAction] = {}
+        self._act_topmost: Optional[QAction] = None
+        self._act_lock: Optional[QAction] = None
+        self._act_auto: Optional[QAction] = None
+
+        self._init_menu_items()
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _init_menu_items(self) -> None:
+        self._act_topmost = QAction("永远置顶展示", self.menu, checkable=True)
+        self._act_topmost.toggled.connect(self._toggle_topmost)
+        self.menu.addAction(self._act_topmost)
+
+        act_front = QAction("显示小组件", self.menu)
+        act_front.triggered.connect(self.on_show_front)
+        self.menu.addAction(act_front)
+
+        act_refresh = QAction("立即刷新数据与额度", self.menu)
+        act_refresh.triggered.connect(self.on_refresh)
+        self.menu.addAction(act_refresh)
+
+        self.menu.addSeparator()
+
+        # 统一「主题」菜单：先列（亮）系，分隔线后列（暗）系
+        theme_menu = self.menu.addMenu("主题")
+        theme_group = QActionGroup(theme_menu)
+        theme_group.setExclusive(True)
+        light_keys = [k for k, v in THEMES.items() if not v["is_dark"]]
+        dark_keys = [k for k, v in THEMES.items() if v["is_dark"]]
+
+        for key in light_keys:
+            act = QAction(str(THEMES[key]["name"]), theme_menu, checkable=True)
+            act.triggered.connect(lambda checked, k=key: checked and self._select_theme(k))
+            theme_group.addAction(act)
+            theme_menu.addAction(act)
+            self._theme_actions[key] = act
+
+        theme_menu.addSeparator()
+
+        for key in dark_keys:
+            act = QAction(str(THEMES[key]["name"]), theme_menu, checkable=True)
+            act.triggered.connect(lambda checked, k=key: checked and self._select_theme(k))
+            theme_group.addAction(act)
+            theme_menu.addAction(act)
+            self._theme_actions[key] = act
+
+        # 组件尺寸三档切换
+        size_menu = self.menu.addMenu("组件尺寸")
+        size_group = QActionGroup(size_menu)
+        size_group.setExclusive(True)
+        for key, (label, _, _) in SIZE_PRESETS.items():
+            act = QAction(label, size_menu, checkable=True)
+            act.triggered.connect(lambda checked, k=key: checked and self._select_size(k))
+            size_group.addAction(act)
+            size_menu.addAction(act)
+            self._size_actions[key] = act
+
+        self._act_lock = QAction("锁定位置（防误拖）", self.menu, checkable=True)
+        self._act_lock.toggled.connect(self._toggle_lock)
+        self.menu.addAction(self._act_lock)
+
+        act_reset = QAction("重置到右上角默认位置", self.menu)
+        act_reset.triggered.connect(self.on_reset_pos)
+        self.menu.addAction(act_reset)
+
+        self.menu.addSeparator()
+
+        act_agy = QAction("配置 / 登录 Antigravity CLI（同步实时额度）", self.menu)
+        act_agy.triggered.connect(self._launch_agy_setup)
+        self.menu.addAction(act_agy)
+
+        self._act_auto = QAction("开机自动启动", self.menu, checkable=True)
+        self._act_auto.toggled.connect(set_autostart_enabled)
+        self.menu.addAction(self._act_auto)
+
+        self.menu.addSeparator()
+
+        act_quit = QAction("退出运行", self.menu)
+        act_quit.triggered.connect(self.on_quit)
+        self.menu.addAction(act_quit)
+
+        self._sync_menu_states()
+
+    def _sync_menu_states(self) -> None:
+        if self._act_topmost is not None:
+            self._act_topmost.blockSignals(True)
+            self._act_topmost.setChecked(self.cfg.always_on_top)
+            self._act_topmost.blockSignals(False)
+        for k, act in self._theme_actions.items():
+            act.setChecked(self.cfg.theme == k)
+        for k, act in self._size_actions.items():
+            act.setChecked(self.cfg.size_preset == k)
+        if self._act_lock is not None:
+            self._act_lock.blockSignals(True)
+            self._act_lock.setChecked(self.cfg.locked)
+            self._act_lock.blockSignals(False)
+        if self._act_auto is not None:
+            self._act_auto.blockSignals(True)
+            self._act_auto.setChecked(is_autostart_enabled())
+            self._act_auto.blockSignals(False)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.on_show_front()
+
+    def popup_at(self, global_pos: QPoint) -> None:
+        self._sync_menu_states()
+        self.menu.exec(global_pos)
+
+    def _toggle_topmost(self, checked: bool) -> None:
+        self.cfg.always_on_top = checked
+        save_config(self.cfg)
+        self.on_topmost_toggled(checked)
+
+    def _select_size(self, key: str) -> None:
+        self.on_size_changed(key)
+        save_config(self.cfg)
+
+    def _select_theme(self, key: str) -> None:
+        self.cfg.theme = key
+        save_config(self.cfg)
+        self.on_theme_changed(key)
+
+    def _toggle_lock(self, checked: bool) -> None:
+        self.cfg.locked = checked
+        save_config(self.cfg)
+        self.on_lock_toggled(checked)
+
+    def _launch_agy_setup(self) -> None:
+        agy_exe = find_agy_executable()
+        if IS_WINDOWS:
+            if agy_exe:
+                cmd = f'& "{agy_exe}" login; & "{agy_exe}" usage; Read-Host "完成后按回车关闭"'
+            else:
+                cmd = (
+                    "Write-Host '正在安装 Antigravity 官方 CLI (agy)...' -ForegroundColor Cyan; "
+                    "irm https://antigravity.google/cli/install.ps1 | iex; "
+                    "Write-Host '安装完成后开始登录以同步额度...' -ForegroundColor Green; "
+                    "& \"$env:LOCALAPPDATA\\agy\\bin\\agy.exe\" login; "
+                    "& \"$env:LOCALAPPDATA\\agy\\bin\\agy.exe\" usage; "
+                    "Read-Host '全部完成后按回车关闭，小组件会自动同步额度'"
+                )
+            subprocess.Popen(
+                ["powershell.exe", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            )
+            return
+
+        if IS_MACOS:
+            if agy_exe:
+                shell_cmd = (
+                    f"{shlex.quote(agy_exe)} login && {shlex.quote(agy_exe)} usage; "
+                    "echo ''; read -p '完成后按回车关闭...'"
+                )
+            else:
+                shell_cmd = (
+                    "echo '正在安装 Antigravity 官方 CLI (agy)...' && "
+                    "curl -fsSL https://antigravity.google/cli/install.sh | bash && "
+                    "agy login && agy usage; "
+                    "echo ''; read -p '全部完成后按回车关闭，小组件会自动同步额度...'"
+                )
+            escaped = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
+            apple_script = (
+                'tell application "Terminal"\n'
+                "  activate\n"
+                f'  do script "{escaped}"\n'
+                "end tell"
+            )
+            subprocess.Popen(["osascript", "-e", apple_script])

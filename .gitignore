@@ -1,0 +1,23 @@
+# Python & 虚拟环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 本地个人配置与日志（避免泄露个人屏幕坐标与本机状态）
+config.json
+*.log
+
+# 打包构建产物
+build/
+dist/
+*.spec
+release/
+
+# 系统与编辑器缓存
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

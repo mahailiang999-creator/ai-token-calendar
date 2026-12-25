@@ -1,0 +1,785 @@
+from __future__ import annotations
+
+import ctypes
+from typing import Any, Dict, List, Optional, Tuple
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
+
+from config import IS_MACOS, IS_WINDOWS, SIZE_PRESETS, TABS, THEMES, WidgetConfig
+from data_collector import DashboardSnapshot, QuotaItem
+from formatters import build_calendar_weeks, compute_heat_level, format_tokens_cn
+
+# Win32 SetWindowPos 常量（彻底保证 Windows 置顶/取消置顶即时可靠生效）
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_HWND_BOTTOM = 1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_SWP_SHOWWINDOW = 0x0040
+
+
+def _win32_set_z_order(widget: QWidget, hwnd_insert_after: int, show: bool = False) -> None:
+    if not IS_WINDOWS:
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE
+        if show:
+            flags |= _SWP_SHOWWINDOW
+        ctypes.windll.user32.SetWindowPos(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_void_p(hwnd_insert_after),
+            0,
+            0,
+            0,
+            0,
+            flags,
+        )
+    except Exception:
+        pass
+
+
+class FloatingTooltip(QWidget):
+    """独立透明浮层 Tooltip，始终高于置顶主窗口且自动避让屏幕边缘。"""
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.ToolTip
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowTransparentForInput,
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(13, 10, 13, 10)
+        self._label = QLabel()
+        self._label.setTextFormat(Qt.RichText)
+        self._label.setWordWrap(False)
+        tooltip_font = (
+            "'PingFang SC', 'Hiragino Sans GB', -apple-system"
+            if IS_MACOS
+            else "'Microsoft YaHei UI', 'Segoe UI'"
+        )
+        self._label.setStyleSheet(
+            f"color: #ede9fe; font-family: {tooltip_font}; font-size: 12px;"
+        )
+        layout.addWidget(self._label)
+        self._bg_color = QColor(24, 18, 40, 246)
+        self._border_color = QColor(196, 181, 253, 130)
+
+    def set_theme_accent(self, theme_key: str, accent_hex: str) -> None:
+        if theme_key == "light_iris":
+            self._bg_color = QColor(24, 18, 40, 246)
+            self._border_color = QColor(196, 181, 253, 130)
+        else:
+            self._bg_color = QColor(18, 20, 28, 244)
+            c = QColor(accent_hex)
+            c.setAlpha(155)
+            self._border_color = c
+        if self.isVisible():
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10, 10)
+        p.fillPath(path, self._bg_color)
+        p.setPen(QPen(self._border_color, 1.0))
+        p.drawPath(path)
+
+    def show_html(self, html: str, global_pos: QPoint) -> None:
+        self._label.setText(html)
+        self.adjustSize()
+
+        screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QRectF(0, 0, 1920, 1080).toRect()
+
+        pad = 16
+        x = global_pos.x() + pad
+        y = global_pos.y() + pad
+        if x + self.width() > geo.right() - 8:
+            x = global_pos.x() - self.width() - pad
+        if y + self.height() > geo.bottom() - 8:
+            y = global_pos.y() - self.height() - pad
+        x = max(geo.left() + 8, x)
+        y = max(geo.top() + 8, y)
+
+        self.move(x, y)
+        if not self.isVisible():
+            self.show()
+        _win32_set_z_order(self, _HWND_TOPMOST, show=True)
+
+
+class TokenCalendarWidget(QWidget):
+    """桌面悬浮小组件（支持亮色纯透明与暗色半透卡片主题、等比缩放与 Win32 永远置顶）。"""
+
+    tab_changed = Signal(str)
+    position_changed = Signal(int, int)
+    context_menu_requested = Signal(QPoint)
+
+    def __init__(self, cfg: WidgetConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.snapshot = DashboardSnapshot()
+
+        self._weeks, self._month_labels = build_calendar_weeks()
+        self._cell_rects: List[Tuple[QRectF, str]] = []
+        self._tab_rects: Dict[str, QRectF] = {}
+        self._ring_rects: List[Tuple[QRectF, str]] = []
+
+        self._hover_date: Optional[str] = None
+        self._hover_ring: Optional[str] = None
+        self._hover_tab: Optional[str] = None
+        self._drag_offset: Optional[QPoint] = None
+
+        self._tooltip = FloatingTooltip()
+        self._sync_tooltip_theme()
+
+        self._topmost_guard = QTimer(self)
+        self._topmost_guard.setInterval(1500)
+        self._topmost_guard.timeout.connect(self._enforce_topmost_if_enabled)
+
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.resize(cfg.width, cfg.height)
+        self.set_always_on_top(cfg.always_on_top, initial=True)
+        self._apply_initial_position()
+
+    def _scale(self) -> float:
+        return self.width() / 668.0
+
+    def _theme(self) -> Dict[str, Any]:
+        return THEMES.get(self.cfg.theme, THEMES["light_iris"])
+
+    def _sync_tooltip_theme(self) -> None:
+        th = self._theme()
+        accent = th["all_scale"][2] if th["is_dark"] else th["all_scale"][1]
+        self._tooltip.set_theme_accent(self.cfg.theme, accent)
+
+    def set_theme(self, theme_key: str) -> None:
+        if theme_key in THEMES:
+            self.cfg.theme = theme_key
+            self._sync_tooltip_theme()
+            self.update()
+
+    def set_always_on_top(self, enabled: bool, initial: bool = False) -> None:
+        self.cfg.always_on_top = bool(enabled)
+        # macOS 上 Qt.Tool 面板在应用失焦时会自动隐藏，因此 macOS 使用 Qt.Window 保持桌面常驻
+        flags = Qt.FramelessWindowHint | (Qt.Window if IS_MACOS else Qt.Tool)
+        if self.cfg.always_on_top:
+            flags |= Qt.WindowStaysOnTopHint
+        else:
+            flags |= Qt.WindowStaysOnBottomHint
+
+        pos_before = self.pos()
+        was_visible = self.isVisible()
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+        if was_visible or not initial:
+            if not initial:
+                self.move(pos_before)
+            self.show()
+            if self.cfg.always_on_top:
+                _win32_set_z_order(self, _HWND_TOPMOST, show=True)
+                self.raise_()
+            else:
+                _win32_set_z_order(self, _HWND_NOTOPMOST, show=True)
+                _win32_set_z_order(self, _HWND_BOTTOM, show=True)
+                if not IS_WINDOWS:
+                    self.lower()
+
+        if IS_WINDOWS and self.cfg.always_on_top:
+            self._topmost_guard.start()
+        else:
+            self._topmost_guard.stop()
+
+    def _enforce_topmost_if_enabled(self) -> None:
+        if self.cfg.always_on_top and self.isVisible() and self._drag_offset is None:
+            _win32_set_z_order(self, _HWND_TOPMOST, show=False)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self.cfg.always_on_top:
+            _win32_set_z_order(self, _HWND_TOPMOST, show=False)
+        else:
+            _win32_set_z_order(self, _HWND_NOTOPMOST, show=False)
+            _win32_set_z_order(self, _HWND_BOTTOM, show=False)
+
+    def set_size_preset(self, preset_key: str) -> None:
+        if preset_key not in SIZE_PRESETS:
+            return
+        _, new_w, new_h = SIZE_PRESETS[preset_key]
+        old_right = self.x() + self.width()
+        old_y = self.y()
+
+        self.cfg.size_preset = preset_key
+        self.cfg.width = new_w
+        self.cfg.height = new_h
+        self.resize(new_w, new_h)
+
+        screen = QApplication.screenAt(self.pos()) or QApplication.primaryScreen()
+        if screen:
+            geo = screen.geometry()
+            new_x = max(geo.left() + 8, min(geo.right() - new_w - 12, old_right - new_w))
+            new_y = max(geo.top() + 8, min(geo.bottom() - new_h - 40, old_y))
+        else:
+            new_x, new_y = max(0, old_right - new_w), old_y
+
+        self.move(new_x, new_y)
+        self.cfg.x, self.cfg.y = new_x, new_y
+        self.position_changed.emit(new_x, new_y)
+        self.update()
+
+    def _apply_initial_position(self) -> None:
+        if self.cfg.x is not None and self.cfg.y is not None:
+            screen = QApplication.primaryScreen()
+            if screen:
+                geo = screen.geometry()
+                x = max(geo.left(), min(geo.right() - self.width() - 8, int(self.cfg.x)))
+                y = max(geo.top(), min(geo.bottom() - self.height() - 40, int(self.cfg.y)))
+                self.move(x, y)
+                self.cfg.x, self.cfg.y = x, y
+                return
+            self.move(int(self.cfg.x), int(self.cfg.y))
+        else:
+            self.reset_to_top_right()
+
+    def reset_to_top_right(self) -> None:
+        screen = QApplication.primaryScreen()
+        if not screen:
+            self.move(100, 20)
+            return
+        geo = screen.availableGeometry() if IS_MACOS else screen.geometry()
+        x = geo.right() - self.width() - 14
+        y = geo.top() + 10
+        self.move(x, y)
+        self.cfg.x, self.cfg.y = x, y
+        self.position_changed.emit(x, y)
+
+    def update_snapshot(self, snapshot: DashboardSnapshot) -> None:
+        self.snapshot = snapshot
+        self._weeks, self._month_labels = build_calendar_weeks()
+        self.update()
+
+    def _current_heat_colors(self) -> List[QColor]:
+        th = self._theme()
+        empty = QColor(*th["empty_cell_rgba"])
+        if self.cfg.active_tab == "all":
+            scale = th["all_scale"]
+        else:
+            scale = th["model_heat_scales"][self.cfg.active_tab]
+        return [empty] + [QColor(c) for c in scale]
+
+    def _current_tab_bg(self, tab_id: str) -> QColor:
+        th = self._theme()
+        if tab_id == "all":
+            return QColor(th["all_tab_bg"])
+        return QColor(th["model_tab_bg"][tab_id])
+
+    def _make_font(
+        self,
+        base_size_px: float,
+        bold: bool = False,
+        mono: bool = False,
+    ) -> QFont:
+        if IS_MACOS:
+            family = "Menlo" if mono else "PingFang SC"
+        else:
+            family = "Consolas" if mono else "Microsoft YaHei UI"
+        font = QFont(family)
+        font.setPixelSize(max(10, int(round(base_size_px * self._scale()))))
+        font.setWeight(QFont.Bold if bold else QFont.Medium)
+        font.setHintingPreference(QFont.PreferNoHinting)
+        return font
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        sc = self._scale()
+        th = self._theme()
+
+        # 背景绘制：亮色为 100% 纯透明(alpha=1 捕获点击)；暗色为精致半透圆角卡片隔绝底层窗口干扰
+        bg_color = QColor(*th["card_bg_rgba"])
+        if th["is_dark"]:
+            card_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+            path = QPainterPath()
+            path.addRoundedRect(card_rect, 14.0 * sc, 14.0 * sc)
+            p.fillPath(path, bg_color)
+            if th["card_border_rgba"]:
+                p.setPen(QPen(QColor(*th["card_border_rgba"]), 1.1))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
+        else:
+            p.fillRect(QRectF(0, 0, w, h), bg_color)
+
+        pad_x = (14.0 if th["is_dark"] else 11.0) * sc
+        cur_y = (8.0 if th["is_dark"] else 6.0) * sc
+
+        # 1. 顶部 6 环单行平铺
+        ring_area_h = 46.0 * sc
+        self._paint_quota_rings(p, QRectF(pad_x, cur_y, w - pad_x * 2, ring_area_h))
+        cur_y += ring_area_h + 5.0 * sc
+
+        # 2. 虚线分隔
+        dash_pen = QPen(QColor(*th["divider_rgba"]), max(1.0, 1.0 * sc), Qt.DashLine)
+        p.setPen(dash_pen)
+        p.drawLine(QPointF(pad_x, cur_y), QPointF(w - pad_x, cur_y))
+        cur_y += 7.0 * sc
+
+        # 3. 标题 + 4 Tab 行
+        tab_bar_h = 25.0 * sc
+        self._paint_header_and_tabs(p, QRectF(pad_x, cur_y, w - pad_x * 2, tab_bar_h))
+        cur_y += tab_bar_h + 5.0 * sc
+
+        # 4. 53 周热力日历图 + 底部累计与图例
+        footer_h = 21.0 * sc
+        bottom_margin = (8.0 if th["is_dark"] else 5.0) * sc
+        heatmap_h = max(78.0, h - cur_y - footer_h - bottom_margin - 6.0 * sc)
+        total_sum, active_days, grid_bottom = self._paint_heatmap(
+            p, QRectF(pad_x, cur_y, w - pad_x * 2, heatmap_h)
+        )
+        footer_y = min(h - footer_h - bottom_margin, grid_bottom + 7.0 * sc)
+
+        self._paint_footer(
+            p,
+            QRectF(pad_x, footer_y, w - pad_x * 2, footer_h),
+            total_sum,
+            active_days,
+        )
+
+    def _paint_quota_rings(self, p: QPainter, area: QRectF) -> None:
+        self._ring_rects.clear()
+        sc = self._scale()
+        th = self._theme()
+        ring_colors = th["ring_colors"]
+        order = ["gem_5h", "gem_wk", "cla_5h", "cla_wk", "gpt_5h", "gpt_wk"]
+        col_w = area.width() / 6.0
+        ring_d = 30.0 * sc
+        stroke_w = 3.6 * sc
+
+        for idx, key in enumerate(order):
+            cell = QRectF(area.left() + idx * col_w, area.top(), col_w - 2.0 * sc, area.height())
+            self._ring_rects.append((cell, key))
+
+            item = self.snapshot.quotas.get(
+                key, QuotaItem(key=key, label=key, percent=None, reset_text="--")
+            )
+            ring_x = cell.left() + 1.0 * sc
+            ring_y = cell.top() + (cell.height() - ring_d) / 2.0
+            ring_rect = QRectF(ring_x, ring_y, ring_d, ring_d)
+
+            # 底层轨道圆
+            track_pen = QPen(QColor(*th["ring_track_rgba"]), stroke_w, Qt.SolidLine, Qt.RoundCap)
+            p.setPen(track_pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(ring_rect)
+
+            # 进度弧
+            ring_color = QColor(ring_colors[key])
+            if item.percent is not None:
+                prog_pen = QPen(ring_color, stroke_w, Qt.SolidLine, Qt.RoundCap)
+                p.setPen(prog_pen)
+                span = -int(round(item.percent / 100.0 * 360 * 16))
+                p.drawArc(ring_rect, 90 * 16, span)
+            else:
+                faded = QColor(ring_color)
+                faded.setAlpha(115 if th["is_dark"] else 80)
+                p.setPen(QPen(faded, stroke_w, Qt.DotLine, Qt.RoundCap))
+                p.drawEllipse(ring_rect)
+
+            # 右侧 3 行文字（第 3 行重置时间点自动适配宽度，确保如「下周三 16:22 重置」绝不截断）
+            tx = ring_x + ring_d + 5.0 * sc
+            tw = max(40.0 * sc, cell.right() - tx)
+
+            p.setPen(QColor(th["text_secondary"]))
+            p.setFont(self._make_font(10.3, bold=True))
+            p.drawText(
+                QRectF(tx, cell.top() + 0.5 * sc, tw, 14.5 * sc),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                item.label,
+            )
+
+            pct_text = f"{item.percent}%" if item.percent is not None else "--"
+            p.setPen(QColor(th["text_primary"]))
+            p.setFont(self._make_font(12.0, bold=True, mono=True))
+            p.drawText(
+                QRectF(tx, cell.top() + 15.0 * sc, tw, 15.5 * sc),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                pct_text,
+            )
+
+            p.setPen(QColor(th["text_muted"]))
+            reset_font = self._make_font(9.0, bold=False)
+            while True:
+                p.setFont(reset_font)
+                if p.fontMetrics().horizontalAdvance(item.reset_text) <= tw or reset_font.pixelSize() <= 9:
+                    break
+                reset_font.setPixelSize(reset_font.pixelSize() - 1)
+            p.drawText(
+                QRectF(tx, cell.top() + 31.0 * sc, tw + 2.0, 14.5 * sc),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                item.reset_text,
+            )
+
+    def _paint_header_and_tabs(self, p: QPainter, area: QRectF) -> None:
+        self._tab_rects.clear()
+        sc = self._scale()
+        th = self._theme()
+
+        p.setPen(QColor(th["text_secondary"]))
+        p.setFont(self._make_font(11.5, bold=True))
+        p.drawText(
+            QRectF(area.left(), area.top(), 210.0 * sc, area.height()),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            "近一年 Token 日历",
+        )
+
+        p.setFont(self._make_font(11.0, bold=True))
+        fm = p.fontMetrics()
+        tab_widths: List[Tuple[str, str, float]] = []
+        total_w = 6.0 * sc
+        for tid, label in TABS:
+            tw = fm.horizontalAdvance(label) + 18.0 * sc
+            tab_widths.append((tid, label, tw))
+            total_w += tw + 2.0 * sc
+        total_w += 2.0 * sc
+
+        pill_rect = QRectF(
+            area.right() - total_w,
+            area.top() + 1.0 * sc,
+            total_w,
+            area.height() - 2.0 * sc,
+        )
+        p.setPen(QPen(QColor(*th["tab_border_rgba"]), 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(pill_rect, 6.0 * sc, 6.0 * sc)
+
+        x = pill_rect.left() + 3.0 * sc
+        for tid, label, tw in tab_widths:
+            r = QRectF(x, pill_rect.top() + 2.5 * sc, tw, pill_rect.height() - 5.0 * sc)
+            self._tab_rects[tid] = r
+            is_active = self.cfg.active_tab == tid
+            is_hover = self._hover_tab == tid
+
+            if is_active:
+                p.setPen(Qt.NoPen)
+                p.setBrush(self._current_tab_bg(tid))
+                p.drawRoundedRect(r, 4.5 * sc, 4.5 * sc)
+                p.setPen(QColor("#ffffff"))
+            else:
+                if is_hover:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(*th["tab_hover_rgba"]))
+                    p.drawRoundedRect(r, 4.5 * sc, 4.5 * sc)
+                p.setPen(QColor(th["text_secondary"]))
+
+            p.drawText(r, Qt.AlignCenter, label)
+            x += tw + 2.0 * sc
+
+    def _paint_heatmap(self, p: QPainter, area: QRectF) -> Tuple[int, int, float]:
+        self._cell_rects.clear()
+        sc = self._scale()
+        th = self._theme()
+        tab = self.cfg.active_tab
+        daily = self.snapshot.daily
+
+        active_vals: List[int] = []
+        total_sum = 0
+        for du in daily.values():
+            val = du.value_for_tab(tab)
+            if val > 0:
+                active_vals.append(val)
+                total_sum += val
+        active_days = len(active_vals)
+        if not active_vals:
+            scale_ref = 1
+        elif len(active_vals) >= 10:
+            active_vals.sort()
+            # 用 95 分位数做 4 级参考上限，防止个别极端峰值压暗整个半年的热力层次
+            scale_ref = max(1, active_vals[int(len(active_vals) * 0.95)])
+        else:
+            scale_ref = max(active_vals)
+
+        colors = self._current_heat_colors()
+        left_pad = 19.0 * sc
+        top_pad = 16.0 * sc
+        num_weeks = max(1, len(self._weeks))
+
+        avail_w = area.width() - left_pad
+        avail_h = area.height() - top_pad
+        step = min(avail_w / num_weeks, avail_h / 7.0)
+        gap = max(2.0, step * 0.20)
+        cell_size = max(5.5, step - gap)
+
+        grid_left = area.left() + left_pad
+        grid_top = area.top() + top_pad
+
+        # 月份标签
+        m_color = QColor(th["text_secondary"])
+        m_color.setAlpha(225)
+        p.setPen(m_color)
+        p.setFont(self._make_font(10.0, bold=True))
+        for wi, label in self._month_labels:
+            mx = grid_left + wi * step
+            p.drawText(
+                QRectF(mx, area.top(), 36.0 * sc, top_pad - 2.0 * sc),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                label,
+            )
+
+        # 左侧星期标签
+        d_color = QColor(th["text_muted"] if th["is_dark"] else th["text_secondary"])
+        d_color.setAlpha(210)
+        p.setPen(d_color)
+        p.setFont(self._make_font(10.0, bold=True))
+        for row, d_label in [(1, "一"), (3, "三"), (5, "五")]:
+            ry = grid_top + row * step
+            p.drawText(
+                QRectF(area.left(), ry - 1.0, left_pad - 3.0 * sc, cell_size + 2.0),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                d_label,
+            )
+
+        radius = max(2.2, cell_size * 0.24)
+        hover_draw: Optional[Tuple[QRectF, QColor]] = None
+        for wi, week in enumerate(self._weeks):
+            for dow, dt in enumerate(week):
+                if dt is None:
+                    continue
+                key = dt.strftime("%Y-%m-%d")
+                du = daily.get(key)
+                val = du.value_for_tab(tab) if du else 0
+                lvl = compute_heat_level(val, scale_ref)
+
+                x = grid_left + wi * step
+                y = grid_top + dow * step
+                rect = QRectF(x, y, cell_size, cell_size)
+                self._cell_rects.append((rect, key))
+
+                if key == self._hover_date:
+                    hover_draw = (rect, colors[lvl])
+                else:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(colors[lvl])
+                    p.drawRoundedRect(rect, radius, radius)
+
+        if hover_draw:
+            hrect, hcolor = hover_draw
+            grow = 1.6 * sc
+            big = hrect.adjusted(-grow, -grow, grow, grow)
+            p.setPen(QPen(QColor(th["hover_border"]), 1.3 * sc))
+            p.setBrush(hcolor)
+            p.drawRoundedRect(big, radius * 1.15, radius * 1.15)
+
+        grid_bottom = grid_top + 6 * step + cell_size
+        return total_sum, active_days, grid_bottom
+
+    def _paint_footer(
+        self,
+        p: QPainter,
+        area: QRectF,
+        total_sum: int,
+        active_days: int,
+    ) -> None:
+        sc = self._scale()
+        th = self._theme()
+        total_txt = format_tokens_cn(total_sum, prefer_yi=True)
+        p.setPen(QColor(th["text_secondary"]))
+        p.setFont(self._make_font(11.0, bold=True))
+        p.drawText(
+            QRectF(area.left(), area.top(), area.width() * 0.65, area.height()),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            f"累计 {total_txt} · 活跃 {active_days} 天",
+        )
+
+        colors = self._current_heat_colors()
+        box = 9.5 * sc
+        gap = 3.2 * sc
+        p.setFont(self._make_font(10.5, bold=False))
+        fm = p.fontMetrics()
+        w_duo = fm.horizontalAdvance("多")
+        w_shao = fm.horizontalAdvance("少")
+
+        rx = area.right() - w_duo
+        p.drawText(QRectF(rx, area.top(), w_duo, area.height()), Qt.AlignCenter, "多")
+        rx -= 5.0 * sc
+        for col in reversed(colors):
+            rx -= box
+            by = area.top() + (area.height() - box) / 2.0
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(rx, by, box, box), 2.2 * sc, 2.2 * sc)
+            rx -= gap
+        rx -= w_shao + 2.0 * sc
+        p.setPen(QColor(th["text_muted"] if th["is_dark"] else th["text_secondary"]))
+        p.drawText(QRectF(rx, area.top(), w_shao, area.height()), Qt.AlignCenter, "少")
+
+    def _build_day_tooltip_html(self, day_key: str) -> str:
+        du = self.snapshot.daily.get(day_key)
+        if not du or du.total <= 0:
+            return (
+                f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:3px;'>{day_key}</div>"
+                f"<div style='color:#d4c8e8;'>当日无 Token 消耗</div>"
+            )
+        has_detail = (du.input_tokens + du.cache_tokens + du.output_tokens) > 0
+        detail_lines = ""
+        if has_detail:
+            detail_lines = (
+                f"<div style='color:#ede9fe;'>输入：{format_tokens_cn(du.input_tokens)} · 输出：{format_tokens_cn(du.output_tokens)}</div>"
+                f"<div style='color:#ede9fe;'>缓存读取：{format_tokens_cn(du.cache_tokens)}</div>"
+            )
+        elif du.archived_threads > 0:
+            detail_lines = "<div style='color:#cbd5e1;'>历史归档汇总（明细日志已由 Codex 清理）</div>"
+
+        footer_parts: List[str] = []
+        if du.calls > 0:
+            footer_parts.append(f"模型调用：{du.calls} 次")
+        if du.archived_threads > 0:
+            footer_parts.append(f"归档会话：{du.archived_threads} 个")
+        footer_line = (
+            f"<div style='color:#d4c8e8;margin-top:3px;'>{' · '.join(footer_parts)}</div>"
+            if footer_parts
+            else ""
+        )
+
+        return (
+            f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:4px;'>{day_key}</div>"
+            f"<div style='color:#c4b5fd;font-weight:700;'>总计：{format_tokens_cn(du.total)} ({du.total:,})</div>"
+            f"{detail_lines}"
+            f"<hr style='border:none;border-top:1px solid rgba(196,181,253,0.28);margin:4px 0;'/>"
+            f"<div><span style='color:#7dd3fc;'>Gemini：</span>{format_tokens_cn(du.gem)}</div>"
+            f"<div><span style='color:#fdba74;'>Claude：</span>{format_tokens_cn(du.cla)}</div>"
+            f"<div><span style='color:#f9a8d4;'>ChatGPT：</span>{format_tokens_cn(du.gpt)}</div>"
+            f"{footer_line}"
+        )
+
+    def _build_ring_tooltip_html(self, ring_key: str) -> str:
+        item = self.snapshot.quotas.get(ring_key)
+        if not item:
+            return ""
+        extra = ""
+        if item.percent is None and ring_key.startswith(("gem_", "cla_")):
+            extra = "<div style='color:#fde68a;margin-top:3px;'>提示：右键小组件可一键安装/登录 agy CLI 启用实时额度</div>"
+        return (
+            f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:3px;'>{item.label}（{item.source}）</div>"
+            f"<div>{item.detail or item.reset_text}</div>"
+            f"{extra}"
+            f"<div style='color:#c4b5fd;margin-top:3px;'>上次刷新：{self.snapshot.updated_at or '--'}</div>"
+        )
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        pos = event.position()
+
+        if self._drag_offset is not None and not self.cfg.locked:
+            global_pt = event.globalPosition().toPoint()
+            self.move(global_pt - self._drag_offset)
+            return
+
+        hit_tab = None
+        for tid, rect in self._tab_rects.items():
+            if rect.contains(pos):
+                hit_tab = tid
+                break
+
+        hit_date = None
+        if not hit_tab:
+            for rect, day_key in self._cell_rects:
+                if rect.adjusted(-1.5, -1.5, 1.5, 1.5).contains(pos):
+                    hit_date = day_key
+                    break
+
+        hit_ring = None
+        if not hit_tab and not hit_date:
+            for rect, rkey in self._ring_rects:
+                if rect.contains(pos):
+                    hit_ring = rkey
+                    break
+
+        need_repaint = (hit_tab != self._hover_tab) or (hit_date != self._hover_date)
+        self._hover_tab = hit_tab
+        self._hover_date = hit_date
+        self._hover_ring = hit_ring
+
+        if hit_tab or hit_date:
+            self.setCursor(Qt.PointingHandCursor)
+        elif not self.cfg.locked:
+            self.setCursor(Qt.OpenHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+
+        if hit_date:
+            self._tooltip.show_html(
+                self._build_day_tooltip_html(hit_date),
+                QCursor.pos(),
+            )
+        elif hit_ring:
+            self._tooltip.show_html(
+                self._build_ring_tooltip_html(hit_ring),
+                QCursor.pos(),
+            )
+        else:
+            self._tooltip.hide()
+
+        if need_repaint:
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover_date = None
+        self._hover_ring = None
+        self._hover_tab = None
+        self._tooltip.hide()
+        self.update()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.RightButton:
+            self._tooltip.hide()
+            self.context_menu_requested.emit(event.globalPosition().toPoint())
+            return
+
+        if event.button() == Qt.LeftButton:
+            pos = event.position()
+            for tid, rect in self._tab_rects.items():
+                if rect.contains(pos):
+                    if self.cfg.active_tab != tid:
+                        self.cfg.active_tab = tid
+                        self.tab_changed.emit(tid)
+                        self.update()
+                    return
+
+            if not self.cfg.locked:
+                self._tooltip.hide()
+                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            self.setCursor(Qt.OpenHandCursor if not self.cfg.locked else Qt.ArrowCursor)
+            pos = self.pos()
+            self.cfg.x, self.cfg.y = pos.x(), pos.y()
+            self.position_changed.emit(pos.x(), pos.y())
+            if self.cfg.always_on_top:
+                _win32_set_z_order(self, _HWND_TOPMOST, show=False)
