@@ -27,10 +27,15 @@ class TestFormattersAndCollector(unittest.TestCase):
     def test_format_countdown_cn(self) -> None:
         now = datetime(2026, 12, 25, 2, 0, 0, tzinfo=timezone.utc).timestamp()
         self.assertEqual(format_countdown_cn(now + 2 * 3600 + 15 * 60, now_ts=now), "2时15分")
-        self.assertEqual(format_countdown_cn(now + 3 * 86400 + 600, now_ts=now), "3天后")
+        self.assertEqual(format_countdown_cn(now + 3 * 86400 + 600, now_ts=now), "3天")
+        self.assertEqual(
+            format_countdown_cn(now + 2 * 86400 + 16 * 3600 + 1800, now_ts=now),
+            "2天16时",
+        )
         self.assertEqual(format_countdown_cn(now + 45 * 60, now_ts=now), "45分")
+        self.assertEqual(format_countdown_cn(now + 20, now_ts=now), "即将重置")
         self.assertEqual(format_countdown_cn("2h 15m"), "2时15分")
-        self.assertEqual(format_countdown_cn("4d 2h"), "4天后")
+        self.assertEqual(format_countdown_cn("4d 2h"), "4天2时")
 
     def test_calendar_weeks_no_overlap(self) -> None:
         weeks, labels = build_calendar_weeks(date(2026, 12, 25))
@@ -233,8 +238,20 @@ class TestFormattersAndCollector(unittest.TestCase):
                 for a in tray.tray_menu.actions()
                 if a.isVisible() and not a.isSeparator()
             ]
-            self.assertEqual(visible_tray_off, ["退出运行"])
+            self.assertIn("退出运行", visible_tray_off)
+            self.assertIn("重置到右上角默认位置", visible_tray_off)
+            self.assertNotIn("取消整窗鼠标穿透", visible_tray_off)
+            self.assertNotIn("解锁位置", visible_tray_off)
             self.assertFalse(w._hover_poll_timer.isActive())
+
+            tray._toggle_lock(True)
+            visible_tray_locked = [
+                a.text()
+                for a in tray.tray_menu.actions()
+                if a.isVisible() and not a.isSeparator()
+            ]
+            self.assertIn("解锁位置", visible_tray_locked)
+            tray._toggle_lock(False)
 
             tray._toggle_click_through(True)
             visible_tray_on = [
@@ -242,7 +259,8 @@ class TestFormattersAndCollector(unittest.TestCase):
                 for a in tray.tray_menu.actions()
                 if a.isVisible() and not a.isSeparator()
             ]
-            self.assertEqual(visible_tray_on, ["取消整窗鼠标穿透", "退出运行"])
+            self.assertIn("取消整窗鼠标穿透", visible_tray_on)
+            self.assertIn("退出运行", visible_tray_on)
             self.assertTrue(w._hover_poll_timer.isActive())
 
             tray._toggle_click_through(False)
@@ -252,7 +270,230 @@ class TestFormattersAndCollector(unittest.TestCase):
                 for a in tray.tray_menu.actions()
                 if a.isVisible() and not a.isSeparator()
             ]
-            self.assertEqual(visible_tray_restored, ["退出运行"])
+            self.assertNotIn("取消整窗鼠标穿透", visible_tray_restored)
+            self.assertIn("退出运行", visible_tray_restored)
+
+    def test_percent_vs_fraction_and_id_300_no_hijack(self) -> None:
+        sample = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gem-5h", "window": "5h", "remainingPercent": 1, "resetIn": "30m"},
+                        {
+                            "id": "bucket-3001",
+                            "window": "weekly",
+                            "usedPercent": 1,
+                            "resetIn": "2d 16h",
+                        },
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": ""},
+                        {"id": "3p-wk", "window": "weekly", "remaining_fraction": 0.01, "resetIn": "5d"},
+                    ],
+                },
+            ]
+        }
+        parsed = _extract_agy_quotas_from_json(sample)
+        self.assertEqual(parsed["gem_5h"][0], 1)
+        self.assertEqual(parsed["gem_wk"][0], 99)
+        self.assertEqual(parsed["cla_5h"][0], 100)
+        self.assertEqual(parsed["cla_5h"][1], "满额")
+        self.assertEqual(parsed["cla_wk"][0], 1)
+
+        txt_used = "Gemini models\n  5-hour limit: 22% used, resets in 1h 10m\n"
+        parsed_txt = _extract_agy_quotas_from_text(txt_used)
+        self.assertEqual(parsed_txt["gem_5h"][0], 78)
+
+    def test_codex_token_count_fallback_and_empty_jsonl_sqlite_safety(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        collector = DataCollector()
+        uid_tc = "01a2a235-809a-7543-90cc-6a7c5a867626"
+        uid_empty = "01a2a235-1111-2222-3333-444444444444"
+
+        with tempfile.TemporaryDirectory() as td:
+            f_tc = Path(td) / f"rollout-2026-12-23T17-22-25-{uid_tc}.jsonl"
+            tc_event = {
+                "timestamp": "2026-12-23T09:22:25.189Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 227046,
+                            "cached_input_tokens": 188902,
+                            "output_tokens": 728,
+                            "total_tokens": 227774,
+                        }
+                    },
+                    "rate_limits": {
+                        "primary": {
+                            "used_percent": 30.0,
+                            "window_minutes": 10080,
+                            "resets_at": "2020-01-01T00:00:00Z",
+                        },
+                        "secondary": None,
+                    },
+                },
+            }
+            # 重复两条相同 total_token_usage 验证不会双倍累加
+            f_tc.write_text(
+                json.dumps(tc_event) + "\n" + json.dumps(tc_event) + "\n",
+                encoding="utf-8",
+            )
+
+            f_empty = Path(td) / f"rollout-2026-12-23T18-00-00-{uid_empty}.jsonl"
+            f_empty.write_text(
+                json.dumps({"timestamp": "2026-12-23T10:00:00Z", "type": "session_meta", "payload": {}})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            def fake_glob(pattern: str, recursive: bool = False):
+                if "antigravity" in pattern:
+                    return []
+                if "sessions" in pattern and "archived_" not in pattern:
+                    return [str(f_tc), str(f_empty)]
+                return []
+
+            with (
+                patch("data_collector.glob.glob", side_effect=fake_glob),
+                patch.object(
+                    collector,
+                    "_load_codex_sqlite_history",
+                    return_value=[
+                        (uid_tc, "2026-12-23", 227774),
+                        (uid_empty, "2026-12-23", 50000),
+                    ],
+                ),
+            ):
+                snap = collector.collect(include_agy_cli=False)
+
+        du = snap.daily["2026-12-23"]
+        self.assertEqual(du.gpt, 227774 + 50000)
+        self.assertEqual(du.cache_tokens, 188902)
+        self.assertEqual(du.output_tokens, 728)
+        self.assertEqual(du.archived_threads, 1)
+        # window_minutes=10080 应路由到周额度环，且过期 ISO 时间戳应判定为已重置
+        self.assertEqual(snap.quotas["gpt_wk"].percent, 100)
+        self.assertEqual(snap.quotas["gpt_wk"].reset_text, "已重置")
+
+    def test_expired_reset_ts_triggers_refresh_only_once(self) -> None:
+        from unittest.mock import patch
+
+        collector = DataCollector()
+        past_ts = datetime.now(timezone.utc).timestamp() - 10.0
+        collector._cached_agy_quotas = {"gem_5h": (50, "即将重置", past_ts)}
+        collector._agy_status = "ok"
+
+        with (
+            patch("data_collector.glob.glob", return_value=[]),
+            patch.object(collector, "_load_codex_sqlite_history", return_value=[]),
+        ):
+            snap1 = collector.collect(include_agy_cli=False)
+            snap2 = collector.collect(include_agy_cli=False)
+
+        self.assertTrue(snap1.ag_activity_changed)
+        self.assertFalse(snap2.ag_activity_changed)
+        self.assertNotIn("剩余 即将重置", snap1.quotas["gem_5h"].detail)
+
+    def test_heatmap_365_window_and_tab_specific_tooltip(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from data_collector import DashboardSnapshot, DayUsage
+        from widget_ui import TokenCalendarWidget
+
+        app = QApplication.instance() or QApplication([])
+        today_str = date.today().strftime("%Y-%m-%d")
+        ancient_str = (date.today() - timedelta(days=500)).strftime("%Y-%m-%d")
+
+        du_today = DayUsage(
+            gem=10_000,
+            cla=0,
+            gpt=5_000,
+            input_tokens=2_000,
+            cache_tokens=7_000,
+            output_tokens=1_000,
+            calls=4,
+            archived_threads=1,
+        )
+        if hasattr(du_today, "record_model_usage"):
+            du_today.record_model_usage("gem", 2_000, 7_000, 1_000)
+        if hasattr(du_today, "archived_tokens"):
+            du_today.archived_tokens = 5_000
+
+        snap = DashboardSnapshot(
+            daily={
+                ancient_str: DayUsage(gem=900_000_000),
+                today_str: du_today,
+            },
+            has_antigravity=True,
+            has_codex=True,
+        )
+        cfg = WidgetConfig(active_tab="all")
+        w = TokenCalendarWidget(cfg)
+        w.update_snapshot(snap)
+        total_sum, active_days = w._compute_visible_calendar_stats()
+        self.assertEqual(active_days, 1)
+        self.assertEqual(total_sum, 15_000)
+
+        tip_all = w._build_day_tooltip_html(today_str)
+        self.assertIn("归档", tip_all)
+
+        w.cfg.active_tab = "cla"
+        tip_cla = w._build_day_tooltip_html(today_str)
+        self.assertIn("当日无 Claude", tip_cla)
+        self.assertNotIn("模型调用：4 次", tip_cla)
+
+    def test_multi_monitor_clamping_and_click_through_occlusion(self) -> None:
+        from unittest.mock import patch
+        from PySide6.QtCore import QPoint, QRect
+        from PySide6.QtWidgets import QApplication
+        from data_collector import DashboardSnapshot, DayUsage
+        from widget_ui import TokenCalendarWidget, clamp_rect_to_screens
+
+        app = QApplication.instance() or QApplication([])
+        primary = QRect(0, 0, 1920, 1040)
+        right_sec = QRect(1920, 0, 2560, 1400)
+        left_sec = QRect(-1920, 0, 1920, 1040)
+
+        # 副屏合法坐标重启后应保留在副屏，绝不强行拉回主屏
+        rx, ry = clamp_rect_to_screens(2800, 24, 820, 278, [primary, right_sec, left_sec], primary)
+        self.assertEqual((rx, ry), (2800, 24))
+        lx, ly = clamp_rect_to_screens(-1500, 24, 820, 278, [primary, right_sec, left_sec], primary)
+        self.assertEqual((lx, ly), (-1500, 24))
+
+        # 拔掉副屏后完全脱屏的坐标应自动救回主屏可见区域
+        ox, oy = clamp_rect_to_screens(3600, 24, 820, 278, [primary], primary)
+        self.assertLessEqual(ox + 820, primary.right() + 1)
+        self.assertGreaterEqual(ox, primary.left())
+
+        # 非置顶 + 整窗穿透且被其他窗口遮挡时，不得弹出幽灵 Tooltip
+        today_str = date.today().strftime("%Y-%m-%d")
+        cfg = WidgetConfig(always_on_top=False, click_through=True)
+        w = TokenCalendarWidget(cfg)
+        w.update_snapshot(
+            DashboardSnapshot(daily={today_str: DayUsage(gem=12345)}, has_antigravity=True)
+        )
+        w.grab()
+        self.assertGreater(len(w._cell_rects), 0)
+        cell_center = w._cell_rects[-1][0].center().toPoint()
+        global_cell_pt = w.mapToGlobal(cell_center)
+
+        with (
+            patch("widget_ui.QCursor.pos", return_value=QPoint(global_cell_pt)),
+            patch.object(w, "isVisible", return_value=True),
+            patch.object(w, "_is_occluded_at", return_value=True),
+        ):
+            w._poll_hover_when_click_through()
+            self.assertFalse(w._tooltip.isVisible())
+        w.set_click_through(False)
 
 
 if __name__ == "__main__":

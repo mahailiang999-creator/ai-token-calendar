@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 APP_NAME = "AI Token Calendar"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
@@ -386,11 +386,16 @@ def load_config() -> WidgetConfig:
 
 
 def save_config(cfg: WidgetConfig) -> None:
+    tmp_file: Optional[Path] = None
     try:
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(
-            json.dumps(asdict(cfg), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        payload = json.dumps(asdict(cfg), ensure_ascii=False, indent=2)
+        tmp_file = CONFIG_FILE.with_suffix(f".json.{os.getpid()}.tmp")
+        tmp_file.write_text(payload, encoding="utf-8")
+        os.replace(tmp_file, CONFIG_FILE)
     except Exception:
-        pass
+        if tmp_file is not None:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except Exception:
+                pass

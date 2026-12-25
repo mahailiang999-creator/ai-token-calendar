@@ -19,12 +19,13 @@ class LocalRefreshWorker(QThread):
 
     finished_snapshot = Signal(object)
 
-    def __init__(self, collector: DataCollector) -> None:
+    def __init__(self, collector: DataCollector, force_sqlite: bool = False) -> None:
         super().__init__()
         self.collector = collector
+        self.force_sqlite = force_sqlite
 
     def run(self) -> None:
-        snap = self.collector.collect(include_agy_cli=False)
+        snap = self.collector.collect(include_agy_cli=False, force_sqlite=self.force_sqlite)
         self.finished_snapshot.emit(snap)
 
 
@@ -54,6 +55,7 @@ class WidgetController(QObject):
         self._local_worker: LocalRefreshWorker | None = None
         self._agy_worker: AgyQuotaWorker | None = None
         self._pending_agy_refresh: bool = False
+        self._shutting_down: bool = False
 
         self.widget.tab_changed.connect(self._on_tab_changed)
         self.widget.position_changed.connect(self._on_position_changed)
@@ -104,24 +106,28 @@ class WidgetController(QObject):
         self.trigger_agy_refresh()
 
     def _manual_refresh_all(self) -> None:
-        self.trigger_local_refresh()
+        self.trigger_local_refresh(force_sqlite=True)
         self.trigger_agy_refresh()
 
-    def trigger_local_refresh(self) -> None:
-        if self._local_worker is not None:
+    def trigger_local_refresh(self, force_sqlite: bool = False) -> None:
+        if self._shutting_down or self._local_worker is not None:
             return
-        worker = LocalRefreshWorker(self.collector)
+        worker = LocalRefreshWorker(self.collector, force_sqlite=force_sqlite)
         worker.finished_snapshot.connect(self._on_local_snapshot)
         worker.finished.connect(lambda w=worker: self._on_local_finished(w))
         self._local_worker = worker
         worker.start()
 
     def trigger_agy_refresh(self) -> None:
+        if self._shutting_down:
+            return
         if self._agy_worker is not None:
             # 不丢弃请求：标记待补跑，等当前请求完成后立刻再拉一次最新额度
             self._pending_agy_refresh = True
             return
         self._pending_agy_refresh = False
+        self.widget.set_syncing(True)
+        self.tray.set_syncing(True)
         worker = AgyQuotaWorker(self.collector)
         worker.finished_result.connect(self._on_agy_result)
         worker.finished.connect(lambda w=worker: self._on_agy_finished(w))
@@ -150,14 +156,15 @@ class WidgetController(QObject):
         if self._agy_worker is worker:
             self._agy_worker = None
         worker.deleteLater()
-        if self._pending_agy_refresh:
+        if not self._shutting_down and self._pending_agy_refresh:
             self._pending_agy_refresh = False
             self.trigger_agy_refresh()
+        else:
+            self.widget.set_syncing(False)
+            self.tray.set_syncing(False)
 
     def _show_widget_briefly(self) -> None:
-        self.widget.show()
-        self.widget.raise_()
-        self.widget.activateWindow()
+        self.widget.flash_to_front()
 
     def _on_tab_changed(self, tab_id: str) -> None:
         self.cfg.active_tab = tab_id
@@ -173,9 +180,20 @@ class WidgetController(QObject):
         save_config(self.cfg)
 
     def _quit(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._local_timer.stop()
+        self._quota_timer.stop()
+        self._agy_debounce.stop()
+        self._agy_retry_timer.stop()
         save_config(self.cfg)
         self.tray.tray.hide()
         self.widget.close()
+        self.collector.abort()
+        for worker in (self._local_worker, self._agy_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(1500)
         self.app.quit()
 
 

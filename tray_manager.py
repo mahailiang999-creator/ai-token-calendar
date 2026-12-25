@@ -100,7 +100,14 @@ def get_autostart_command() -> str:
         if IS_FROZEN:
             return f'"{Path(sys.executable).resolve()}"'
         vbs_path = APP_DIR / "启动小组件.vbs"
-        return f'wscript.exe "{vbs_path}"'
+        venv_pythonw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
+        if vbs_path.is_file() and venv_pythonw.is_file():
+            return f'wscript.exe "{vbs_path}"'
+        exe_path = Path(sys.executable).resolve()
+        pythonw = exe_path.with_name("pythonw.exe")
+        runner = pythonw if pythonw.is_file() else exe_path
+        main_py = (APP_DIR / "main.py").resolve()
+        return f'"{runner}" "{main_py}"'
     return " ".join(shlex.quote(arg) for arg in _get_macos_program_arguments())
 
 
@@ -209,28 +216,14 @@ class TrayManager(QObject):
 
         self.icon = load_app_icon()
         self.tray = QSystemTrayIcon(self.icon, self)
-        self.tray.setToolTip("AI Token 日历小组件（左键显示，右键退出运行）")
+        self.tray.setToolTip("AI Token 日历小组件（左键显示，右键快捷操作与设置）")
+        self._is_syncing: bool = False
 
-        # 小组件右键使用的完整设置菜单（强制置顶，避免被“永远置顶”的主窗口遮挡）
-        self.menu = QMenu()
+        # 小组件右键使用的完整设置菜单（同时作为托盘「更多设置」子菜单复用，解决亮色锁定态或 macOS 菜单栏操作需求）
+        self.menu = QMenu("更多设置")
         self.menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.menu.aboutToShow.connect(self._sync_menu_states)
         self.menu.aboutToShow.connect(lambda m=self.menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m)))
-
-        # 右下角系统托盘右键使用的极简菜单（平时仅保留「退出运行」，开启整窗穿透时动态显示「取消整窗鼠标穿透」）
-        self.tray_menu = QMenu()
-        self.tray_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-        self.tray_menu.aboutToShow.connect(self._sync_tray_menu_states)
-        self.tray_menu.aboutToShow.connect(
-            lambda m=self.tray_menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m))
-        )
-        self._act_tray_disable_ct = QAction("取消整窗鼠标穿透", self.tray_menu)
-        self._act_tray_disable_ct.triggered.connect(lambda: self._toggle_click_through(False))
-        self.tray_menu.addAction(self._act_tray_disable_ct)
-        self._act_tray_sep = self.tray_menu.addSeparator()
-        act_tray_quit = QAction("退出运行", self.tray_menu)
-        act_tray_quit.triggered.connect(self.on_quit)
-        self.tray_menu.addAction(act_tray_quit)
 
         self._theme_actions: dict[str, QAction] = {}
         self._size_actions: dict[str, QAction] = {}
@@ -238,11 +231,51 @@ class TrayManager(QObject):
         self._opacity_slider: Optional[QSlider] = None
         self._opacity_value_label: Optional[QLabel] = None
         self._act_topmost: Optional[QAction] = None
+        self._act_refresh: Optional[QAction] = None
         self._act_lock: Optional[QAction] = None
         self._act_click_through: Optional[QAction] = None
         self._act_auto: Optional[QAction] = None
 
         self._init_menu_items()
+
+        # 右下角系统托盘（及 macOS 顶部菜单栏）快捷救援菜单
+        self.tray_menu = QMenu()
+        self.tray_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.tray_menu.aboutToShow.connect(self._sync_tray_menu_states)
+        self.tray_menu.aboutToShow.connect(
+            lambda m=self.tray_menu: QTimer.singleShot(0, lambda: _ensure_menu_topmost(m))
+        )
+
+        act_tray_front = QAction("显示小组件", self.tray_menu)
+        act_tray_front.triggered.connect(self.on_show_front)
+        self.tray_menu.addAction(act_tray_front)
+
+        self._act_tray_refresh = QAction("立即刷新数据与额度", self.tray_menu)
+        self._act_tray_refresh.triggered.connect(self.on_refresh)
+        self.tray_menu.addAction(self._act_tray_refresh)
+
+        self.tray_menu.addSeparator()
+
+        self._act_tray_disable_ct = QAction("取消整窗鼠标穿透", self.tray_menu)
+        self._act_tray_disable_ct.triggered.connect(lambda: self._toggle_click_through(False))
+        self.tray_menu.addAction(self._act_tray_disable_ct)
+
+        self._act_tray_unlock = QAction("解锁位置", self.tray_menu)
+        self._act_tray_unlock.triggered.connect(lambda: self._toggle_lock(False))
+        self.tray_menu.addAction(self._act_tray_unlock)
+
+        act_tray_reset = QAction("重置到右上角默认位置", self.tray_menu)
+        act_tray_reset.triggered.connect(self.on_reset_pos)
+        self.tray_menu.addAction(act_tray_reset)
+
+        self.tray_menu.addMenu(self.menu)
+        self._act_tray_sep = self.tray_menu.addSeparator()
+
+        act_tray_quit = QAction("退出运行", self.tray_menu)
+        act_tray_quit.triggered.connect(self.on_quit)
+        self.tray_menu.addAction(act_tray_quit)
+
+        self._sync_menu_states()
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
@@ -259,6 +292,7 @@ class TrayManager(QObject):
         act_refresh = QAction("立即刷新数据与额度", self.menu)
         act_refresh.triggered.connect(self.on_refresh)
         self.menu.addAction(act_refresh)
+        self._act_refresh = act_refresh
 
         self.menu.addSeparator()
 
@@ -400,7 +434,13 @@ class TrayManager(QObject):
         act_quit.triggered.connect(self.on_quit)
         self.menu.addAction(act_quit)
 
-        self._sync_menu_states()
+    def set_syncing(self, syncing: bool) -> None:
+        self._is_syncing = bool(syncing)
+        label = "正在同步实时额度…" if self._is_syncing else "立即刷新数据与额度"
+        if self._act_refresh is not None:
+            self._act_refresh.setText(label)
+        if hasattr(self, "_act_tray_refresh") and self._act_tray_refresh is not None:
+            self._act_tray_refresh.setText(label)
 
     def _sync_menu_states(self) -> None:
         if self._act_topmost is not None:
@@ -435,12 +475,17 @@ class TrayManager(QObject):
 
     def _sync_tray_menu_states(self) -> None:
         is_ct = bool(self.cfg.click_through)
-        self._act_tray_disable_ct.setVisible(is_ct)
-        self._act_tray_sep.setVisible(is_ct)
+        is_locked = bool(self.cfg.locked)
+        if hasattr(self, "_act_tray_disable_ct"):
+            self._act_tray_disable_ct.setVisible(is_ct)
+        if hasattr(self, "_act_tray_unlock"):
+            self._act_tray_unlock.setVisible(is_locked)
         if is_ct:
-            self.tray.setToolTip("AI Token 日历小组件（当前整窗穿透中，右键可取消穿透或退出）")
+            self.tray.setToolTip("AI Token 日历小组件（当前整窗穿透中，右键可取消穿透或修改设置）")
+        elif is_locked:
+            self.tray.setToolTip("AI Token 日历小组件（位置已锁定，右键可解锁或打开更多设置）")
         else:
-            self.tray.setToolTip("AI Token 日历小组件（左键显示，右键退出运行）")
+            self.tray.setToolTip("AI Token 日历小组件（左键显示，右键快捷操作与设置）")
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -490,6 +535,7 @@ class TrayManager(QObject):
     def _toggle_lock(self, checked: bool) -> None:
         self.cfg.locked = checked
         save_config(self.cfg)
+        self._sync_menu_states()
         self.on_lock_toggled(checked)
 
     def _toggle_click_through(self, checked: bool) -> None:

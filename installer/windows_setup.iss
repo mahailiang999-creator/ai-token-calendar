@@ -41,6 +41,7 @@ Name: "{autoprograms}\AI Token 日历小组件"; Filename: "{app}\AITokenCalenda
 Name: "{autodesktop}\AI Token 日历"; Filename: "{app}\AITokenCalendar.exe"; IconFilename: "{app}\AITokenCalendar.exe"; Tasks: desktopicon
 
 [Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "AITokenCalendarWidget"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AITokenCalendarWidget"; ValueData: """{app}\AITokenCalendar.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [UninstallDelete]

@@ -15,7 +15,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from formatters import format_countdown_cn, format_reset_time_cn, parse_reset_timestamp
+from formatters import (
+    format_remaining_note_cn,
+    format_reset_time_cn,
+    parse_reset_timestamp,
+)
+
+
+@dataclass
+class ModelDayDetail:
+    input_tokens: int = 0
+    cache_tokens: int = 0
+    output_tokens: int = 0
+    calls: int = 0
 
 
 @dataclass
@@ -28,6 +40,8 @@ class DayUsage:
     output_tokens: int = 0
     calls: int = 0
     archived_threads: int = 0
+    archived_tokens: int = 0
+    model_details: Dict[str, ModelDayDetail] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
@@ -41,6 +55,39 @@ class DayUsage:
         if tab == "gpt":
             return self.gpt
         return self.total
+
+    def record_model_usage(
+        self,
+        model_key: str,
+        inp: int,
+        cache: int,
+        out: int,
+        calls: int = 1,
+    ) -> None:
+        detail = self.model_details.setdefault(model_key, ModelDayDetail())
+        detail.input_tokens += inp
+        detail.cache_tokens += cache
+        detail.output_tokens += out
+        detail.calls += calls
+
+    def merge_from(self, other: "DayUsage") -> None:
+        self.gem += other.gem
+        self.cla += other.cla
+        self.gpt += other.gpt
+        self.input_tokens += other.input_tokens
+        self.cache_tokens += other.cache_tokens
+        self.output_tokens += other.output_tokens
+        self.calls += other.calls
+        self.archived_threads += other.archived_threads
+        self.archived_tokens += other.archived_tokens
+        for mk, md in other.model_details.items():
+            self.record_model_usage(
+                mk,
+                md.input_tokens,
+                md.cache_tokens,
+                md.output_tokens,
+                calls=md.calls,
+            )
 
 
 @dataclass
@@ -107,20 +154,39 @@ def find_agy_executable() -> Optional[str]:
     return None
 
 
-def _parse_percent(val: Any) -> Optional[int]:
-    if val is None:
+def _format_record_time_note(ts_raw: Optional[str]) -> str:
+    if not ts_raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        now_local = datetime.now().astimezone()
+        if local_dt.date() == now_local.date():
+            return f" · 记录于 {local_dt.strftime('%H:%M')}"
+        return f" · 记录于 {local_dt.strftime('%m/%d %H:%M')}"
+    except Exception:
+        return ""
+
+
+def _parse_percent(val: Any, is_fraction: bool = False) -> Optional[int]:
+    if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         num = float(val)
-        if 0.0 < num <= 1.0:
+        if is_fraction and 0.0 <= num <= 1.0:
             num *= 100.0
         return max(0, min(100, int(round(num))))
-    m = re.search(r"(\d+(?:\.\d+)?)\s*%", str(val))
+    text = str(val).strip()
+    if not text:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
     if m:
         return max(0, min(100, int(round(float(m.group(1))))))
     try:
-        num = float(str(val).strip())
-        if 0.0 < num <= 1.0:
+        num = float(text)
+        if is_fraction and 0.0 <= num <= 1.0:
             num *= 100.0
         return max(0, min(100, int(round(num))))
     except ValueError:
@@ -133,7 +199,7 @@ def _extract_agy_quotas_from_json(payload: Any) -> Dict[str, Tuple[Optional[int]
 
     def walk(node: Any, path_hint: str = "") -> None:
         if isinstance(node, list):
-            for idx, item in enumerate(node):
+            for item in node:
                 walk(item, path_hint)
             return
         if not isinstance(node, dict):
@@ -157,34 +223,52 @@ def _extract_agy_quotas_from_json(payload: Any) -> Dict[str, Tuple[Optional[int]
         ]
         ctx = " ".join(label_parts).lower()
 
-        is_claude = any(k in ctx for k in ("claude", "anthropic", "third_party", "third-party", "partner"))
+        is_claude = any(k in ctx for k in ("claude", "anthropic", "third_party", "third-party", "partner", "3p-"))
         is_gemini = "gemini" in ctx and not is_claude
 
-        is_5h = any(k in ctx for k in ("5h", "5-hour", "5_hour", "five_hour", "five-hour", "five hour", "300"))
-        is_wk = any(k in ctx for k in ("week", "7d", "7-day", "10080"))
+        win_tokens = {
+            str(node.get("window", "")).strip().lower(),
+            str(node.get("period", "")).strip().lower(),
+            str(node.get("limitType", "")).strip().lower(),
+            str(node.get("limit_type", "")).strip().lower(),
+        }
+        is_5h = (
+            any(k in ctx for k in ("5h", "5-hour", "5_hour", "five_hour", "five-hour", "five hour"))
+            or bool(win_tokens & {"300", "300m"})
+        )
+        is_wk = (
+            any(k in ctx for k in ("week", "7d", "7-day", "7_day"))
+            or bool(win_tokens & {"10080", "10080m"})
+        )
 
         rem_pct: Optional[int] = None
-        for k in (
-            "remainingPercent",
-            "remaining_percent",
-            "remainingFraction",
-            "remaining_fraction",
-            "remainingPct",
-            "remaining_pct",
-            "leftPercent",
-            "left_percent",
-            "remaining",
-            "percentRemaining",
+        for k, is_frac in (
+            ("remainingFraction", True),
+            ("remaining_fraction", True),
+            ("remainingPercent", False),
+            ("remaining_percent", False),
+            ("remainingPct", False),
+            ("remaining_pct", False),
+            ("leftPercent", False),
+            ("left_percent", False),
+            ("percentRemaining", False),
+            ("remaining", False),
         ):
             if k in node and node[k] is not None:
-                rem_pct = _parse_percent(node[k])
+                rem_pct = _parse_percent(node[k], is_fraction=is_frac)
                 if rem_pct is not None:
                     break
 
         if rem_pct is None:
-            for k in ("usedPercent", "used_percent", "usedFraction", "used_fraction", "usagePercent"):
+            for k, is_frac in (
+                ("usedFraction", True),
+                ("used_fraction", True),
+                ("usedPercent", False),
+                ("used_percent", False),
+                ("usagePercent", False),
+            ):
                 if k in node and node[k] is not None:
-                    used = _parse_percent(node[k])
+                    used = _parse_percent(node[k], is_fraction=is_frac)
                     if used is not None:
                         rem_pct = max(0, min(100, 100 - used))
                         break
@@ -207,10 +291,17 @@ def _extract_agy_quotas_from_json(payload: Any) -> Dict[str, Tuple[Optional[int]
 
         if rem_pct is not None and (is_gemini or is_claude) and (is_5h or is_wk):
             prefix = "cla" if is_claude else "gem"
-            suffix = "5h" if is_5h else "wk"
+            if is_wk and not any(w in win_tokens for w in ("5h", "5-hour", "5_hour", "300", "300m")):
+                suffix = "wk" if not is_5h else ("wk" if "week" in win_tokens or "weekly" in win_tokens else "5h")
+            else:
+                suffix = "5h" if is_5h else "wk"
             slot = f"{prefix}_{suffix}"
             reset_ts = parse_reset_timestamp(reset_raw)
-            reset_str = format_reset_time_cn(reset_ts if reset_ts is not None else reset_raw) if reset_raw is not None else "正常"
+            reset_str = (
+                format_reset_time_cn(reset_ts if reset_ts is not None else reset_raw)
+                if reset_raw is not None
+                else "满额"
+            )
             if slot not in results or (
                 results[slot][0] is not None and rem_pct < results[slot][0]
             ):
@@ -242,10 +333,12 @@ def _extract_agy_quotas_from_text(text: str) -> Dict[str, Tuple[Optional[int], s
         m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
         if current_group and (is_5h or is_wk) and m_pct:
             pct = max(0, min(100, int(round(float(m_pct.group(1))))))
+            if "used" in low and "remain" not in low and "left" not in low:
+                pct = max(0, min(100, 100 - pct))
             m_rst = re.search(r"(?:reset[s]?\s*(?:in|at)?\s*[: ]+)([^\n,|]+)", line, re.IGNORECASE)
             raw_rst = m_rst.group(1).strip() if m_rst else None
             rst_ts = parse_reset_timestamp(raw_rst)
-            rst = format_reset_time_cn(rst_ts if rst_ts is not None else raw_rst) if raw_rst else "正常"
+            rst = format_reset_time_cn(rst_ts if rst_ts is not None else raw_rst) if raw_rst else "满额"
             slot = f"{current_group}_{'5h' if is_5h else 'wk'}"
             results[slot] = (pct, rst, rst_ts)
     return results
@@ -256,11 +349,22 @@ class DataCollector:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._collect_lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen[str]] = None
+        self._aborting: bool = False
         self._ag_cache: Dict[str, Tuple[float, int, Dict[str, DayUsage]]] = {}
         self._ag_total_tokens_last: Optional[int] = None
+        self._triggered_reset_timestamps: Set[Tuple[str, float]] = set()
         self._codex_cache: Dict[
             str,
-            Tuple[float, int, Dict[str, DayUsage], Optional[Tuple[str, Dict[str, Any]]], Set[str]],
+            Tuple[
+                float,
+                int,
+                Dict[str, DayUsage],
+                Optional[Tuple[float, str, Dict[str, Any]]],
+                Set[str],
+            ],
         ] = {}
         # Codex SQLite 历史归档缓存：(mtime_sig, last_check_ts, list[(thread_id, day, tokens)])
         self._codex_db_sig: Optional[Tuple[str, float, int]] = None
@@ -271,6 +375,17 @@ class DataCollector:
         self._agy_message: str = ""
         self._agy_last_ok_at: str = ""
         self._agy_needs_retry: bool = False
+
+    def abort(self) -> None:
+        """在程序退出时立即中断正在阻塞的 CLI 子进程，确保后台线程秒级退出。"""
+        self._aborting = True
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def _scan_antigravity_file(self, filepath: str) -> Dict[str, DayUsage]:
         daily: Dict[str, DayUsage] = {}
@@ -299,19 +414,25 @@ class DataCollector:
                 model = str(obj.get("model") or "").lower()
                 if "claude" in model:
                     bucket.cla += tot
+                    model_key = "cla"
                 elif "gpt" in model or "openai" in model:
                     bucket.gpt += tot
+                    model_key = "gpt"
                 else:
                     bucket.gem += tot
+                    model_key = "gem"
+                bucket.record_model_usage(model_key, in_t, ca_t, out_t, calls=1)
         return daily
 
     def _scan_codex_file(
         self, filepath: str
-    ) -> Tuple[Dict[str, DayUsage], Optional[Tuple[str, Dict[str, Any]]], Set[str]]:
-        daily: Dict[str, DayUsage] = {}
+    ) -> Tuple[Dict[str, DayUsage], Optional[Tuple[float, str, Dict[str, Any]]], Set[str]]:
+        tur_daily: Dict[str, DayUsage] = {}
+        tc_daily: Dict[str, DayUsage] = {}
+        prev_tc_totals: Tuple[int, int, int, int] = (0, 0, 0, 0)
         seen_resp: Set[str] = set()
         thread_ids: Set[str] = set()
-        latest_rl: Optional[Tuple[str, Dict[str, Any]]] = None
+        latest_rl: Optional[Tuple[float, str, Dict[str, Any]]] = None
 
         # 从文件名末尾提取 UUID 作为 thread_id 兜底（如 rollout-2026-12-25T09-06-43-<uuid>.jsonl）
         m_uuid = re.search(
@@ -326,7 +447,11 @@ class DataCollector:
             for line in fp:
                 if not line.strip():
                     continue
-                if '"token_usage_record"' not in line and '"rate_limits"' not in line:
+                if (
+                    '"token_usage_record"' not in line
+                    and '"token_count"' not in line
+                    and '"rate_limits"' not in line
+                ):
                     continue
                 try:
                     obj = json.loads(line)
@@ -356,19 +481,52 @@ class DataCollector:
                     day = _iso_to_local_day(obj.get("timestamp"))
                     if not day:
                         continue
-                    bucket = daily.setdefault(day, DayUsage())
+                    uncached = max(0, inp - cached)
+                    bucket = tur_daily.setdefault(day, DayUsage())
                     bucket.gpt += tot
-                    bucket.input_tokens += max(0, inp - cached)
+                    bucket.input_tokens += uncached
                     bucket.cache_tokens += cached
                     bucket.output_tokens += outp
                     bucket.calls += 1
+                    bucket.record_model_usage("gpt", uncached, cached, outp, calls=1)
 
-                elif ev_type == "event_msg" and payload.get("rate_limits"):
-                    ts = str(obj.get("timestamp") or "")
+                elif ev_type == "event_msg":
                     rl = payload.get("rate_limits")
-                    if isinstance(rl, dict) and (latest_rl is None or ts > latest_rl[0]):
-                        latest_rl = (ts, rl)
+                    if isinstance(rl, dict):
+                        ts = str(obj.get("timestamp") or "")
+                        ts_epoch = parse_reset_timestamp(ts) or 0.0
+                        if latest_rl is None or (ts_epoch, ts) > (latest_rl[0], latest_rl[1]):
+                            latest_rl = (ts_epoch, ts, rl)
 
+                    if payload.get("type") == "token_count" and not tur_daily:
+                        info = payload.get("info")
+                        tot_u = info.get("total_token_usage") if isinstance(info, dict) else None
+                        if isinstance(tot_u, dict):
+                            c_inp = int(tot_u.get("input_tokens") or 0)
+                            c_cached = int(tot_u.get("cached_input_tokens") or 0)
+                            c_out = int(tot_u.get("output_tokens") or 0)
+                            c_tot = int(tot_u.get("total_tokens") or (c_inp + c_out))
+                            p_tot, p_inp, p_cached, p_out = prev_tc_totals
+                            if c_tot < p_tot:
+                                p_tot, p_inp, p_cached, p_out = 0, 0, 0, 0
+                            d_tot = c_tot - p_tot
+                            if d_tot > 0:
+                                d_inp = max(0, c_inp - p_inp)
+                                d_cached = max(0, c_cached - p_cached)
+                                d_out = max(0, c_out - p_out)
+                                prev_tc_totals = (c_tot, c_inp, c_cached, c_out)
+                                day = _iso_to_local_day(obj.get("timestamp"))
+                                if day:
+                                    uncached = max(0, d_inp - d_cached)
+                                    b_tc = tc_daily.setdefault(day, DayUsage())
+                                    b_tc.gpt += d_tot
+                                    b_tc.input_tokens += uncached
+                                    b_tc.cache_tokens += d_cached
+                                    b_tc.output_tokens += d_out
+                                    b_tc.calls += 1
+                                    b_tc.record_model_usage("gpt", uncached, d_cached, d_out, calls=1)
+
+        daily = tur_daily if tur_daily else tc_daily
         return daily, latest_rl, thread_ids
 
     def _find_codex_state_db(self) -> Optional[str]:
@@ -438,12 +596,14 @@ class DataCollector:
         return self._codex_db_rows
 
     def refresh_agy_quotas(self) -> bool:
-        """通过官方 `agy usage --json` 静默获取 Gemini 与 Claude 的实时额度（带自动重试与失败保底）。"""
+        """通过官方 `agy usage --json` 静默获取 Gemini 与 Claude 的实时额度（带自动重试与可中断退出）。"""
+        if self._aborting:
+            return False
         agy_exe = find_agy_executable()
         if not agy_exe:
             with self._lock:
                 self._agy_status = "missing_cli"
-                self._agy_message = "未安装 agy CLI（右键托盘可一键安装并登录以显示实时额度）"
+                self._agy_message = "未安装 agy CLI（右键小组件或托盘可一键安装并登录以显示实时额度）"
                 self._cached_agy_quotas = {}
                 self._agy_needs_retry = False
             return False
@@ -453,26 +613,33 @@ class DataCollector:
 
         # 遇偶发代理 EOF / 超时自动重试一次
         for attempt in range(2):
+            if self._aborting:
+                return False
+            proc: Optional[subprocess.Popen[str]] = None
             try:
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     [agy_exe, "usage", "--json"],
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=18,
                     creationflags=creation_flags,
                 )
-                stdout = (proc.stdout or "").strip()
-                stderr = (proc.stderr or "").strip()
+                with self._proc_lock:
+                    self._active_proc = proc
+                raw_out, raw_err = proc.communicate(timeout=14)
+                rc = proc.returncode
+                stdout = (raw_out or "").strip()
+                stderr = (raw_err or "").strip()
                 combined = f"{stdout}\n{stderr}".lower()
 
-                if proc.returncode != 0 and any(
+                if rc != 0 and any(
                     k in combined for k in ("login", "sign in", "authenticate", "unauthorized")
                 ):
                     with self._lock:
                         self._agy_status = "not_logged_in"
-                        self._agy_message = "agy CLI 尚未登录（右键托盘运行 agy login 即可同步额度）"
+                        self._agy_message = "agy CLI 尚未登录（右键运行配置向导即可同步额度）"
                         self._cached_agy_quotas = {}
                         self._agy_needs_retry = False
                     return False
@@ -501,12 +668,25 @@ class DataCollector:
                     else "当前账号未返回个人额度条（可能为网络波动或未登录）"
                 )
             except subprocess.TimeoutExpired:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                        proc.communicate(timeout=1)
+                    except Exception:
+                        pass
                 last_err_msg = "agy usage 查询超时，正在自动重试"
             except Exception as exc:
                 last_err_msg = f"读取 agy 额度失败: {exc}"
+            finally:
+                with self._proc_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
 
-            if attempt == 0:
-                time.sleep(1.2)
+            if attempt == 0 and not self._aborting:
+                time.sleep(1.0)
+
+        if self._aborting:
+            return False
 
         # 两次均失败：保留上次成功的缓存数值，不闪回 "--"，并标记需要 15 秒后快退重试
         with self._lock:
@@ -518,11 +698,16 @@ class DataCollector:
             self._agy_needs_retry = True
         return False
 
-    def collect(self, include_agy_cli: bool = False) -> DashboardSnapshot:
+    def collect(self, include_agy_cli: bool = False, force_sqlite: bool = False) -> DashboardSnapshot:
         if include_agy_cli:
             self.refresh_agy_quotas()
 
+        with self._collect_lock:
+            return self._collect_locked(force_sqlite=force_sqlite or include_agy_cli)
+
+    def _collect_locked(self, force_sqlite: bool = False) -> DashboardSnapshot:
         merged: Dict[str, DayUsage] = {}
+        ag_tokens_sum = 0
 
         # 1. 增量扫描 Antigravity 日志
         ag_pattern = os.path.expanduser(
@@ -546,14 +731,8 @@ class DataCollector:
                 self._ag_cache[f] = (st.st_mtime, st.st_size, file_daily)
 
             for day, du in file_daily.items():
-                m = merged.setdefault(day, DayUsage())
-                m.gem += du.gem
-                m.cla += du.cla
-                m.gpt += du.gpt
-                m.input_tokens += du.input_tokens
-                m.cache_tokens += du.cache_tokens
-                m.output_tokens += du.output_tokens
-                m.calls += du.calls
+                ag_tokens_sum += du.total
+                merged.setdefault(day, DayUsage()).merge_from(du)
 
         # 2. 增量扫描 Codex (ChatGPT) 日志
         codex_files = set(
@@ -566,7 +745,7 @@ class DataCollector:
             if stale not in codex_files:
                 del self._codex_cache[stale]
 
-        latest_codex_rl: Optional[Tuple[str, Dict[str, Any]]] = None
+        latest_codex_rl: Optional[Tuple[float, str, Dict[str, Any]]] = None
         covered_codex_threads: Set[str] = set()
         for f in codex_files:
             try:
@@ -580,33 +759,33 @@ class DataCollector:
                 file_daily, file_rl, file_tids = self._scan_codex_file(f)
                 self._codex_cache[f] = (st.st_mtime, st.st_size, file_daily, file_rl, file_tids)
 
-            covered_codex_threads.update(file_tids)
-            if file_rl and (latest_codex_rl is None or file_rl[0] > latest_codex_rl[0]):
+            # 仅当 .jsonl 文件中实际提取到 Token 时才标记为已覆盖，防止空/不兼容文件屏蔽 SQLite 归档兜底
+            if any(du.gpt > 0 for du in file_daily.values()):
+                covered_codex_threads.update(file_tids)
+            if file_rl and (
+                latest_codex_rl is None
+                or (file_rl[0], file_rl[1]) > (latest_codex_rl[0], latest_codex_rl[1])
+            ):
                 latest_codex_rl = file_rl
 
             for day, du in file_daily.items():
-                m = merged.setdefault(day, DayUsage())
-                m.gpt += du.gpt
-                m.input_tokens += du.input_tokens
-                m.cache_tokens += du.cache_tokens
-                m.output_tokens += du.output_tokens
-                m.calls += du.calls
+                merged.setdefault(day, DayUsage()).merge_from(du)
 
-        # 2.5 补齐 Codex state_*.sqlite 中 .jsonl 已被清理的早期历史线程（按 thread_id 严格去重）
-        for tid, day, tokens_used in self._load_codex_sqlite_history(force=include_agy_cli):
+        # 2.5 补齐 Codex state_*.sqlite 中 .jsonl 已被清理或未覆盖的会话（按 thread_id 严格去重）
+        for tid, day, tokens_used in self._load_codex_sqlite_history(force=force_sqlite):
             if tid in covered_codex_threads:
                 continue
             m = merged.setdefault(day, DayUsage())
             m.gpt += tokens_used
             m.archived_threads += 1
+            m.archived_tokens += tokens_used
 
         # 检测 Antigravity 本地总 Token 是否发生新变化（用于事件驱动立即刷新 agy 额度）
-        ag_total_now = sum(d.gem + d.cla for d in merged.values())
         ag_activity_changed = (
             self._ag_total_tokens_last is not None
-            and ag_total_now != self._ag_total_tokens_last
+            and ag_tokens_sum != self._ag_total_tokens_last
         )
-        self._ag_total_tokens_last = ag_total_now
+        self._ag_total_tokens_last = ag_tokens_sum
 
         # 3. 组装 6 个圆环额度（线程安全读取 agy 缓存）
         quotas: Dict[str, QuotaItem] = {}
@@ -627,11 +806,21 @@ class DataCollector:
         ]:
             if key in agy_cache_copy:
                 pct, cached_rst, rst_ts = agy_cache_copy[key]
-                # 若已经跨过上次记录的重置时间点，也主动触发一次 agy 刷新
-                if rst_ts is not None and rst_ts <= now_utc_ts:
-                    ag_activity_changed = True
+                # 若刚跨过上次记录的重置时间点，每个过期时间戳仅主动触发一次刷新，避免断网/时钟偏差时无限循环
+                if rst_ts is not None:
+                    self._triggered_reset_timestamps = {
+                        item
+                        for item in self._triggered_reset_timestamps
+                        if item[0] != key or item[1] == rst_ts
+                    }
+                    if (
+                        rst_ts <= now_utc_ts
+                        and (key, rst_ts) not in self._triggered_reset_timestamps
+                    ):
+                        self._triggered_reset_timestamps.add((key, rst_ts))
+                        ag_activity_changed = True
                 rst_point = format_reset_time_cn(rst_ts) if rst_ts is not None else cached_rst
-                cd_part = f"（剩余 {format_countdown_cn(rst_ts)}）" if rst_ts is not None else ""
+                cd_part = format_remaining_note_cn(rst_ts, now_ts=now_utc_ts) if rst_ts is not None else ""
                 sync_note = f" · 同步于 {agy_last_ok}" if agy_last_ok else ""
                 quotas[key] = QuotaItem(
                     key=key,
@@ -665,26 +854,37 @@ class DataCollector:
 
         if latest_codex_rl:
             codex_status = "ok"
-            rl_ts, rl = latest_codex_rl
+            _, rl_ts_str, rl = latest_codex_rl
+            rec_note = _format_record_time_note(rl_ts_str)
             now_ts = datetime.now(timezone.utc).timestamp()
-            for slot_name, item_ref in [("primary", gpt_5h), ("secondary", gpt_wk)]:
+            for slot_name in ("primary", "secondary"):
                 part = rl.get(slot_name)
                 if not isinstance(part, dict):
                     continue
+                win_min = part.get("window_minutes")
+                if isinstance(win_min, (int, float)) and win_min >= 1440:
+                    item_ref = gpt_wk
+                elif isinstance(win_min, (int, float)) and 0 < win_min < 1440:
+                    item_ref = gpt_5h
+                else:
+                    item_ref = gpt_5h if slot_name == "primary" else gpt_wk
+
                 used_pct = part.get("used_percent")
                 resets_at = part.get("resets_at")
-                if resets_at is not None and isinstance(resets_at, (int, float)) and resets_at <= now_ts:
+                rst_ts = parse_reset_timestamp(resets_at, now_ts=now_ts)
+                if rst_ts is not None and rst_ts <= now_ts:
                     # 窗口已过重置时间，按已重置展示
                     item_ref.percent = 100
                     item_ref.reset_text = "已重置"
-                    item_ref.detail = "上次记录窗口已重置（下次对话后更新）"
+                    item_ref.detail = f"上次记录窗口已重置（下次对话后更新）{rec_note}"
                 elif used_pct is not None:
                     rem = max(0, min(100, int(round(100.0 - float(used_pct)))))
-                    rst_point = format_reset_time_cn(resets_at)
-                    cd_txt = format_countdown_cn(resets_at, now_ts=now_ts)
+                    rst_target = rst_ts if rst_ts is not None else resets_at
+                    rst_point = format_reset_time_cn(rst_target)
+                    cd_part = format_remaining_note_cn(rst_target, now_ts=now_ts)
                     item_ref.percent = rem
                     item_ref.reset_text = rst_point
-                    item_ref.detail = f"剩余 {rem}% · {rst_point}（剩余 {cd_txt}）"
+                    item_ref.detail = f"剩余 {rem}% · {rst_point}{cd_part}{rec_note}"
 
         quotas["gpt_5h"] = gpt_5h
         quotas["gpt_wk"] = gpt_wk
@@ -693,7 +893,7 @@ class DataCollector:
         has_antigravity = bool(
             Path(os.path.expanduser("~/.gemini/antigravity")).is_dir()
             or ag_files
-            or ag_total_now > 0
+            or ag_tokens_sum > 0
             or agy_cache_copy
             or find_agy_executable() is not None
         )

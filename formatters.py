@@ -113,7 +113,7 @@ def format_tokens_cn(count: int, prefer_yi: bool = False) -> str:
 
 
 def format_countdown_from_seconds(seconds: float) -> str:
-    """将剩余秒数格式化为简洁中文倒计时（天 / 时 / 分）。"""
+    """将剩余秒数格式化为简洁中文时长（天时 / 时分 / 分）。"""
     if seconds <= 60:
         return "即将重置"
     total_minutes = int(seconds // 60)
@@ -121,10 +121,23 @@ def format_countdown_from_seconds(seconds: float) -> str:
     hours = (total_minutes % (24 * 60)) // 60
     minutes = total_minutes % 60
     if days >= 1:
-        return f"{days}天后"
+        return f"{days}天{hours}时" if hours > 0 else f"{days}天"
     if hours >= 1:
         return f"{hours}时{minutes:02d}分" if minutes > 0 else f"{hours}时"
     return f"{minutes}分"
+
+
+def format_remaining_note_cn(
+    resets_at: Optional[object],
+    now_ts: Optional[float] = None,
+) -> str:
+    """生成括号内的剩余时长说明，避免出现“剩余 2天后”或“剩余 即将重置”等语病。"""
+    cd = format_countdown_cn(resets_at, now_ts=now_ts)
+    if not cd or cd == "未知":
+        return ""
+    if cd == "即将重置":
+        return "（即将重置）"
+    return f"（剩余 {cd}）"
 
 
 def format_countdown_cn(

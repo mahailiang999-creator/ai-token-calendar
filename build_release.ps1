@@ -53,7 +53,11 @@ if (-not $iscc) {
 }
 
 if ($iscc) {
-    $ver = if ($env:APP_VERSION) { $env:APP_VERSION } else { "1.0.0" }
+    $ver = if ($env:APP_VERSION) {
+        $env:APP_VERSION
+    } else {
+        (& $Python -c "import config; print(config.APP_VERSION)").Trim()
+    }
     & $iscc "/DAppVersion=$ver" "installer\windows_setup.iss"
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup 编译安装包失败。"

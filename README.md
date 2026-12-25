@@ -8,7 +8,7 @@
 
 ![支持平台](https://img.shields.io/badge/支持平台-Windows%20%7C%20macOS-0078D4?style=flat-square)
 ![Python 版本](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
-![界面框架](https://img.shields.io/badge/界面框架-PySide6%20(Qt6)-41CD52?style=flat-square)
+![界面框架](<https://img.shields.io/badge/界面框架-PySide6%20(Qt6)-41CD52?style=flat-square>)
 ![开源协议](https://img.shields.io/badge/开源协议-MIT-8b5cf6?style=flat-square)
 
 <br />
@@ -29,8 +29,8 @@
 - **贴心的双平台桌面体验**：
   - 支持 **标准 / 大号 / 特大号** 三档等比缩放，清晰适配 1080P / 2K / 4K 与 Retina 屏幕；
   - 支持 **25%～100% 透明度实时滑动调节**、**永远置顶展示**、**一键重置右上角**、**开机自动启动**（Windows 注册表 / macOS LaunchAgent）；
-  - **双模式鼠标穿透**：开启「锁定位置」后，无论亮色或暗色主题，所有透明空白区域自动穿透点击底层应用；右键还可选 **「整窗鼠标穿透」**（点击 100% 穿透底层，同时仍保留悬停查看每日 Token 详情，并在右下角托盘一键取消穿透）；
-  - 右键桌面小组件可打开全部设置项；右下角（或 macOS 顶部菜单栏）托盘图标平时仅保留「退出运行」，极简克制。
+  - **双模式鼠标穿透**：开启「锁定位置」后，无论亮色或暗色主题，所有透明空白区域自动穿透点击底层应用；右键还可选 **「整窗鼠标穿透」**（点击 100% 穿透底层，同时仍保留悬停查看每日 Token 详情，并在系统托盘一键取消穿透）；
+  - 右键桌面小组件或系统托盘（及 macOS 顶部菜单栏）均可快捷刷新、解锁位置、重置位置并访问完整设置菜单。
 - **100% 本地优先与隐私安全**：仅在本地扫描日志并调用本机官方 CLI，不向任何第三方服务器上报你的对话或使用数据。
 
 ---
@@ -47,6 +47,7 @@
 
 > **关于未签名应用的安全提示**  
 > 本项目为开源个人工具，未购买商业代码签名证书：
+>
 > - **Windows** 首次双击若出现「Windows 已保护你的电脑」提示，点击 **更多信息 → 仍要运行** 即可。
 > - **macOS** 首次打开若提示无法验证开发者，可右键点击 `AITokenCalendar.app` 选择 **打开**，或在终端执行一次 `xattr -cr /Applications/AITokenCalendar.app`。
 
@@ -93,14 +94,14 @@ open 启动小组件_macOS.command
 
 ## 数据来源与配置路径
 
-| 项目 | 说明 |
-| --- | --- |
-| Antigravity (Gemini / Claude) 每日 Token | 每 5 秒增量扫描本机 `~/.gemini/antigravity` 对话日志 |
-| Codex / ChatGPT 每日 Token 与额度 | 每 5 秒增量扫描本机 `~/.codex` 会话日志及归档数据库 |
-| Gemini / Claude 5 小时与周实时额度 | 静默调用本机已登录的官方 `agy usage --json`（右键小组件可一键引导安装与登录） |
-| Windows 配置文件路径 | `%APPDATA%\AITokenCalendar\config.json`（自动兼容迁移旧版同目录配置） |
-| macOS 配置文件路径 | `~/Library/Application Support/AITokenCalendar/config.json` |
-| 开机自动启动机制 | Windows 写入当前用户 `Run` 注册表；macOS 生成 `~/Library/LaunchAgents/com.aitokencalendar.widget.plist` |
+| 项目                                     | 说明                                                                                                    |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Antigravity (Gemini / Claude) 每日 Token | 每 5 秒增量扫描本机 `~/.gemini/antigravity` 对话日志                                                    |
+| Codex / ChatGPT 每日 Token 与额度        | 每 5 秒增量扫描本机 `~/.codex` 会话日志及归档数据库                                                     |
+| Gemini / Claude 5 小时与周实时额度       | 静默调用本机已登录的官方 `agy usage --json`（右键小组件可一键引导安装与登录）                           |
+| Windows 配置文件路径                     | `%APPDATA%\AITokenCalendar\config.json`（自动兼容迁移旧版同目录配置）                                   |
+| macOS 配置文件路径                       | `~/Library/Application Support/AITokenCalendar/config.json`                                             |
+| 开机自动启动机制                         | Windows 写入当前用户 `Run` 注册表；macOS 生成 `~/Library/LaunchAgents/com.aitokencalendar.widget.plist` |
 
 ---
 

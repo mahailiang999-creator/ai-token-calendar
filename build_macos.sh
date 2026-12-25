@@ -49,11 +49,12 @@ echo "==> 4. 使用 PyInstaller 构建 AITokenCalendar.app..."
 
 APP_BUNDLE="$ROOT/dist/AITokenCalendar.app"
 PLIST_PATH="$APP_BUNDLE/Contents/Info.plist"
+DEFAULT_VER="$("$PY" -c "import config; print(config.APP_VERSION)")"
 if [ -f "$PLIST_PATH" ]; then
   /usr/libexec/PlistBuddy -c "Delete :LSUIElement" "$PLIST_PATH" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$PLIST_PATH"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" "$PLIST_PATH" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${APP_VERSION:-1.0.0}" "$PLIST_PATH"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${APP_VERSION:-$DEFAULT_VER}" "$PLIST_PATH"
 fi
 
 echo "==> 5. 封装标准 macOS .dmg 安装镜像..."

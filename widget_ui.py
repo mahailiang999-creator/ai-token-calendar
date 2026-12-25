@@ -3,8 +3,9 @@ from __future__ import annotations
 import ctypes
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QCloseEvent,
     QColor,
     QCursor,
     QFont,
@@ -33,6 +34,70 @@ _WS_EX_TRANSPARENT = 0x00000020
 _WS_EX_LAYERED = 0x00080000
 _VK_LBUTTON = 0x01
 _VK_RBUTTON = 0x02
+_GA_ROOT = 2
+
+
+class _WinPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def clamp_rect_to_screens(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    screen_rects: List[QRect],
+    fallback_rect: QRect,
+    keep_fully_inside: bool = True,
+    min_visible: int = 80,
+) -> Tuple[int, int]:
+    """将窗口坐标适配到所属屏幕（原生保留副屏位置；仅当拔掉副屏彻底脱屏时自动救回可见屏幕）。"""
+    valid_screens = [r for r in screen_rects if r.isValid() and not r.isEmpty()]
+    if not valid_screens:
+        if fallback_rect.isValid() and not fallback_rect.isEmpty():
+            valid_screens = [fallback_rect]
+        else:
+            return x, y
+
+    target_rect = QRect(x, y, w, h)
+    center = QPoint(x + w // 2, y + h // 2)
+    chosen: Optional[QRect] = None
+
+    for sr in valid_screens:
+        if sr.contains(center):
+            chosen = sr
+            break
+
+    if chosen is None:
+        best_area = 0
+        for sr in valid_screens:
+            inter = target_rect.intersected(sr)
+            if not inter.isEmpty():
+                area = inter.width() * inter.height()
+                if area > best_area:
+                    best_area = area
+                    chosen = sr
+
+    if chosen is None:
+        fb = fallback_rect if (fallback_rect.isValid() and not fallback_rect.isEmpty()) else valid_screens[0]
+        nx = max(fb.left() + 8, min(fb.left() + fb.width() - w - 12, x))
+        ny = max(fb.top() + 8, min(fb.top() + fb.height() - h - 12, y))
+        return nx, ny
+
+    s_left = chosen.left()
+    s_top = chosen.top()
+    s_right = s_left + chosen.width()
+    s_bottom = s_top + chosen.height()
+
+    if keep_fully_inside:
+        nx = max(s_left, min(max(s_left, s_right - w), x))
+        ny = max(s_top, min(max(s_top, s_bottom - h), y))
+    else:
+        vis_x = min(w, max(48, min_visible))
+        vis_y = min(h, max(36, min_visible))
+        nx = max(s_left - w + vis_x, min(s_right - vis_x, x))
+        ny = max(s_top, min(s_bottom - vis_y, y))
+    return nx, ny
 
 
 def _win32_set_z_order(widget: QWidget, hwnd_insert_after: int, show: bool = False) -> None:
@@ -206,6 +271,7 @@ class TokenCalendarWidget(QWidget):
         self._hover_ring: Optional[str] = None
         self._hover_tab: Optional[str] = None
         self._drag_offset: Optional[QPoint] = None
+        self._is_syncing: bool = False
 
         self._tooltip = FloatingTooltip()
         self._sync_tooltip_theme()
@@ -249,6 +315,12 @@ class TokenCalendarWidget(QWidget):
         self.cfg.opacity = clamped
         self.setWindowOpacity(clamped / 100.0)
 
+    def set_syncing(self, syncing: bool) -> None:
+        flag = bool(syncing)
+        if self._is_syncing != flag:
+            self._is_syncing = flag
+            self.update()
+
     def set_locked(self, locked: bool) -> None:
         self.cfg.locked = bool(locked)
         if self.cfg.locked:
@@ -273,6 +345,8 @@ class TokenCalendarWidget(QWidget):
                 if not initial:
                     self.move(pos_before)
                 self.show()
+                if not self.cfg.always_on_top:
+                    self.lower()
 
         if self.cfg.click_through:
             self._hover_poll_timer.start()
@@ -337,6 +411,61 @@ class TokenCalendarWidget(QWidget):
         if IS_WINDOWS and self.cfg.click_through:
             _win32_set_click_through(self, True)
 
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._topmost_guard.stop()
+        self._hover_poll_timer.stop()
+        self._tooltip.close()
+        super().closeEvent(event)
+
+    def _all_available_screen_rects(self) -> Tuple[List[QRect], QRect]:
+        screens = QApplication.screens()
+        rects = [s.availableGeometry() for s in screens if s is not None]
+        primary = QApplication.primaryScreen()
+        fb = primary.availableGeometry() if primary else (rects[0] if rects else QRect(0, 0, 1920, 1080))
+        return rects, fb
+
+    def ensure_on_visible_screen(self, keep_fully_inside: bool = True) -> None:
+        rects, fb = self._all_available_screen_rects()
+        nx, ny = clamp_rect_to_screens(
+            self.x(),
+            self.y(),
+            self.width(),
+            self.height(),
+            rects,
+            fb,
+            keep_fully_inside=keep_fully_inside,
+        )
+        if (nx, ny) != (self.x(), self.y()):
+            self.move(nx, ny)
+            self.cfg.x, self.cfg.y = nx, ny
+            self.position_changed.emit(nx, ny)
+
+    def flash_to_front(self) -> None:
+        """托盘点击「显示小组件」时：若脱屏先自动救回可见屏，并临时浮到当前窗口上方供查看。"""
+        self.ensure_on_visible_screen(keep_fully_inside=True)
+        if self.cfg.always_on_top:
+            self.show()
+            _win32_set_z_order(self, _HWND_TOPMOST, show=True)
+            self.raise_()
+            return
+
+        # 非永远置顶模式下临时移除置底限制并唤醒到最前，用户点回其他窗口时自然退回后台
+        flags = Qt.FramelessWindowHint | (Qt.Window if IS_MACOS else Qt.Tool)
+        if not IS_WINDOWS and self.cfg.click_through:
+            flags |= Qt.WindowTransparentForInput
+        pos_before = self.pos()
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.move(pos_before)
+        self.show()
+        if IS_WINDOWS:
+            _win32_set_z_order(self, _HWND_TOPMOST, show=True)
+            if self.cfg.click_through:
+                _win32_set_click_through(self, True)
+            QTimer.singleShot(120, lambda: _win32_set_z_order(self, _HWND_NOTOPMOST, show=False))
+        self.raise_()
+        self.activateWindow()
+
     def set_size_preset(self, preset_key: str) -> None:
         if preset_key not in SIZE_PRESETS:
             return
@@ -349,13 +478,16 @@ class TokenCalendarWidget(QWidget):
         self.cfg.height = new_h
         self.resize(new_w, new_h)
 
-        screen = QApplication.screenAt(self.pos()) or QApplication.primaryScreen()
-        if screen:
-            geo = screen.geometry()
-            new_x = max(geo.left() + 8, min(geo.right() - new_w - 12, old_right - new_w))
-            new_y = max(geo.top() + 8, min(geo.bottom() - new_h - 40, old_y))
-        else:
-            new_x, new_y = max(0, old_right - new_w), old_y
+        rects, fb = self._all_available_screen_rects()
+        new_x, new_y = clamp_rect_to_screens(
+            old_right - new_w,
+            old_y,
+            new_w,
+            new_h,
+            rects,
+            fb,
+            keep_fully_inside=True,
+        )
 
         self.move(new_x, new_y)
         self.cfg.x, self.cfg.y = new_x, new_y
@@ -364,15 +496,18 @@ class TokenCalendarWidget(QWidget):
 
     def _apply_initial_position(self) -> None:
         if self.cfg.x is not None and self.cfg.y is not None:
-            screen = QApplication.primaryScreen()
-            if screen:
-                geo = screen.geometry()
-                x = max(geo.left(), min(geo.right() - self.width() - 8, int(self.cfg.x)))
-                y = max(geo.top(), min(geo.bottom() - self.height() - 40, int(self.cfg.y)))
-                self.move(x, y)
-                self.cfg.x, self.cfg.y = x, y
-                return
-            self.move(int(self.cfg.x), int(self.cfg.y))
+            rects, fb = self._all_available_screen_rects()
+            x, y = clamp_rect_to_screens(
+                int(self.cfg.x),
+                int(self.cfg.y),
+                self.width(),
+                self.height(),
+                rects,
+                fb,
+                keep_fully_inside=True,
+            )
+            self.move(x, y)
+            self.cfg.x, self.cfg.y = x, y
         else:
             self.reset_to_top_right()
 
@@ -381,8 +516,8 @@ class TokenCalendarWidget(QWidget):
         if not screen:
             self.move(100, 20)
             return
-        geo = screen.availableGeometry() if IS_MACOS else screen.geometry()
-        x = geo.right() - self.width() - 14
+        geo = screen.availableGeometry()
+        x = geo.left() + geo.width() - self.width() - 14
         y = geo.top() + 10
         self.move(x, y)
         self.cfg.x, self.cfg.y = x, y
@@ -613,12 +748,23 @@ class TokenCalendarWidget(QWidget):
         th = self._theme()
 
         p.setPen(QColor(th["text_secondary"]))
-        p.setFont(self._make_font(11.5, bold=True))
+        title_font = self._make_font(11.5, bold=True)
+        p.setFont(title_font)
+        title_text = "近一年 Token 日历"
         p.drawText(
             QRectF(area.left(), area.top(), 210.0 * sc, area.height()),
             Qt.AlignLeft | Qt.AlignVCenter,
-            "近一年 Token 日历",
+            title_text,
         )
+        if self._is_syncing:
+            title_w = p.fontMetrics().horizontalAdvance(title_text)
+            p.setPen(QColor(th["text_muted"]))
+            p.setFont(self._make_font(9.5, bold=False))
+            p.drawText(
+                QRectF(area.left() + title_w + 6.0 * sc, area.top(), 110.0 * sc, area.height()),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                "· 正在同步额度…",
+            )
 
         p.setFont(self._make_font(11.0, bold=True))
         fm = p.fontMetrics()
@@ -664,6 +810,28 @@ class TokenCalendarWidget(QWidget):
             p.drawText(r, Qt.AlignCenter, label)
             x += tw + 2.0 * sc
 
+    def _visible_day_keys(self) -> List[str]:
+        keys: List[str] = []
+        for week in self._weeks:
+            for dt in week:
+                if dt is not None:
+                    keys.append(dt.strftime("%Y-%m-%d"))
+        return keys
+
+    def _compute_visible_calendar_stats(self) -> Tuple[int, int]:
+        tab = self._effective_active_tab()
+        daily = self.snapshot.daily
+        total_sum = 0
+        active_days = 0
+        for key in self._visible_day_keys():
+            du = daily.get(key)
+            if du is not None:
+                val = du.value_for_tab(tab)
+                if val > 0:
+                    total_sum += val
+                    active_days += 1
+        return total_sum, active_days
+
     def _paint_heatmap(self, p: QPainter, area: QRectF) -> Tuple[int, int, float]:
         self._cell_rects.clear()
         sc = self._scale()
@@ -673,7 +841,10 @@ class TokenCalendarWidget(QWidget):
 
         active_vals: List[int] = []
         total_sum = 0
-        for du in daily.values():
+        for key in self._visible_day_keys():
+            du = daily.get(key)
+            if du is None:
+                continue
             val = du.value_for_tab(tab)
             if val > 0:
                 active_vals.append(val)
@@ -804,22 +975,89 @@ class TokenCalendarWidget(QWidget):
 
     def _build_day_tooltip_html(self, day_key: str) -> str:
         du = self.snapshot.daily.get(day_key)
+        tab = self._effective_active_tab()
+        tab_names = {"gem": "Gemini", "cla": "Claude", "gpt": "ChatGPT"}
+        tab_colors = {"gem": "#7dd3fc", "cla": "#fdba74", "gpt": "#f9a8d4"}
+
+        if tab in tab_names:
+            m_name = tab_names[tab]
+            m_color = tab_colors[tab]
+            val = du.value_for_tab(tab) if du else 0
+            if not du or val <= 0:
+                extra_total = (
+                    f"<div style='color:#94a3b8;margin-top:2px;'>全平台合计：{format_tokens_cn(du.total)}</div>"
+                    if (du and du.total > 0)
+                    else ""
+                )
+                return (
+                    f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:3px;'>{day_key}</div>"
+                    f"<div style='color:#d4c8e8;'>当日无 {m_name} Token 消耗</div>"
+                    f"{extra_total}"
+                )
+
+            md = du.model_details.get(tab)
+            detail_parts: List[str] = []
+            if md and (md.input_tokens + md.cache_tokens + md.output_tokens) > 0:
+                detail_parts.append(
+                    f"<div style='color:#ede9fe;'>输入：{format_tokens_cn(md.input_tokens)} · 输出：{format_tokens_cn(md.output_tokens)}</div>"
+                )
+                detail_parts.append(
+                    f"<div style='color:#ede9fe;'>缓存读取：{format_tokens_cn(md.cache_tokens)}</div>"
+                )
+            if tab == "gpt" and du.archived_threads > 0:
+                arch_tok = du.archived_tokens or max(
+                    0, val - ((md.input_tokens + md.cache_tokens + md.output_tokens) if md else 0)
+                )
+                if arch_tok > 0:
+                    detail_parts.append(
+                        f"<div style='color:#cbd5e1;'>历史归档：{format_tokens_cn(arch_tok)}（明细日志已清理）</div>"
+                    )
+
+            footer_parts: List[str] = []
+            if md and md.calls > 0:
+                footer_parts.append(f"模型调用：{md.calls} 次")
+            if tab == "gpt" and du.archived_threads > 0:
+                footer_parts.append(f"归档会话：{du.archived_threads} 个")
+            if du.total > val:
+                footer_parts.append(f"全平台合计：{format_tokens_cn(du.total)}")
+            footer_line = (
+                f"<div style='color:#d4c8e8;margin-top:3px;'>{' · '.join(footer_parts)}</div>"
+                if footer_parts
+                else ""
+            )
+            return (
+                f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:4px;'>{day_key}</div>"
+                f"<div style='color:{m_color};font-weight:700;'>{m_name}：{format_tokens_cn(val)} ({val:,})</div>"
+                f"{''.join(detail_parts)}"
+                f"{footer_line}"
+            )
+
         if not du or du.total <= 0:
             return (
                 f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:3px;'>{day_key}</div>"
                 f"<div style='color:#d4c8e8;'>当日无 Token 消耗</div>"
             )
         has_detail = (du.input_tokens + du.cache_tokens + du.output_tokens) > 0
-        detail_lines = ""
+        detail_blocks: List[str] = []
         if has_detail:
-            detail_lines = (
+            detail_blocks.append(
                 f"<div style='color:#ede9fe;'>输入：{format_tokens_cn(du.input_tokens)} · 输出：{format_tokens_cn(du.output_tokens)}</div>"
                 f"<div style='color:#ede9fe;'>缓存读取：{format_tokens_cn(du.cache_tokens)}</div>"
             )
-        elif du.archived_threads > 0:
-            detail_lines = "<div style='color:#cbd5e1;'>历史归档汇总（明细日志已由 Codex 清理）</div>"
+        if du.archived_threads > 0:
+            arch_tok = du.archived_tokens or max(
+                0, du.total - (du.input_tokens + du.cache_tokens + du.output_tokens)
+            )
+            if has_detail and arch_tok > 0:
+                detail_blocks.append(
+                    f"<div style='color:#cbd5e1;'>历史归档：{format_tokens_cn(arch_tok)}（无输入/输出拆分）</div>"
+                )
+            elif not has_detail:
+                detail_blocks.append(
+                    "<div style='color:#cbd5e1;'>历史归档汇总（明细日志已由 Codex 清理）</div>"
+                )
 
-        footer_parts: List[str] = []
+        footer_parts = []
         if du.calls > 0:
             footer_parts.append(f"模型调用：{du.calls} 次")
         if du.archived_threads > 0:
@@ -852,7 +1090,7 @@ class TokenCalendarWidget(QWidget):
         return (
             f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:4px;'>{day_key}</div>"
             f"<div style='color:#c4b5fd;font-weight:700;'>总计：{format_tokens_cn(du.total)} ({du.total:,})</div>"
-            f"{detail_lines}"
+            f"{''.join(detail_blocks)}"
             f"{models_block}"
             f"{footer_line}"
         )
@@ -863,12 +1101,17 @@ class TokenCalendarWidget(QWidget):
             return ""
         extra = ""
         if item.percent is None and ring_key.startswith(("gem_", "cla_")):
-            extra = "<div style='color:#fde68a;margin-top:3px;'>提示：右键小组件可一键安装/登录 agy CLI 启用实时额度</div>"
+            extra = "<div style='color:#fde68a;margin-top:3px;'>提示：右键小组件或托盘可一键安装/登录 agy CLI 启用实时额度</div>"
+        sync_line = (
+            "正在后台同步最新额度…"
+            if self._is_syncing
+            else f"上次刷新：{self.snapshot.updated_at or '--'}"
+        )
         return (
             f"<div style='font-weight:700;color:#ddd6fe;margin-bottom:3px;'>{item.label}（{item.source}）</div>"
             f"<div>{item.detail or item.reset_text}</div>"
             f"{extra}"
-            f"<div style='color:#c4b5fd;margin-top:3px;'>上次刷新：{self.snapshot.updated_at or '--'}</div>"
+            f"<div style='color:#c4b5fd;margin-top:3px;'>{sync_line}</div>"
         )
 
     def _update_hover_at(
@@ -934,6 +1177,29 @@ class TokenCalendarWidget(QWidget):
         if need_repaint:
             self.update()
 
+    def _is_occluded_at(self, global_pos: QPoint) -> bool:
+        """在非置顶 + 整窗穿透模式下检测鼠标所在位置是否已被其他应用窗口遮挡，杜绝隔窗弹出幽灵 Tooltip。"""
+        if self.cfg.always_on_top:
+            return False
+        if not IS_WINDOWS:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.WindowFromPoint(_WinPoint(int(global_pos.x()), int(global_pos.y())))
+            if not hwnd:
+                return False
+            self_hwnd = int(self.winId())
+            tip_hwnd = int(self._tooltip.winId()) if self._tooltip.isVisible() else 0
+            root_hwnd = user32.GetAncestor(ctypes.c_void_p(hwnd), _GA_ROOT) or hwnd
+            if int(hwnd) in (self_hwnd, tip_hwnd) or int(root_hwnd) in (self_hwnd, tip_hwnd):
+                return False
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(ctypes.c_void_p(root_hwnd), buf, 64)
+            # 仅当鼠标直接悬停在桌面壁纸/图标层（Progman / WorkerW）之上时才认为置底小组件可见
+            return buf.value not in ("Progman", "WorkerW")
+        except Exception:
+            return False
+
     def _poll_hover_when_click_through(self) -> None:
         if not self.cfg.click_through or not self.isVisible():
             return
@@ -942,7 +1208,7 @@ class TokenCalendarWidget(QWidget):
             return
         global_pos = QCursor.pos()
         local_pt = self.mapFromGlobal(global_pos)
-        if not self.rect().contains(local_pt):
+        if not self.rect().contains(local_pt) or self._is_occluded_at(global_pos):
             self._clear_hover()
             return
         self._update_hover_at(QPointF(local_pt), global_pos, allow_tab_hover=False)
@@ -985,6 +1251,19 @@ class TokenCalendarWidget(QWidget):
         if event.button() == Qt.LeftButton and self._drag_offset is not None:
             self._drag_offset = None
             self.setCursor(Qt.OpenHandCursor if not self.cfg.locked else Qt.ArrowCursor)
+            rects, fb = self._all_available_screen_rects()
+            nx, ny = clamp_rect_to_screens(
+                self.x(),
+                self.y(),
+                self.width(),
+                self.height(),
+                rects,
+                fb,
+                keep_fully_inside=False,
+                min_visible=72,
+            )
+            if (nx, ny) != (self.x(), self.y()):
+                self.move(nx, ny)
             pos = self.pos()
             self.cfg.x, self.cfg.y = pos.x(), pos.y()
             self.position_changed.emit(pos.x(), pos.y())
