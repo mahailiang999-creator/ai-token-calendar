@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 APP_NAME = "AI Token Calendar"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
@@ -77,7 +77,7 @@ _LIGHT_BASE: Dict[str, Any] = {
     },
 }
 
-# 暗色基础面板（半透暗夜圆角底板隔绝底层文字干扰 + 亮白锐利字 + 发光热力阶梯）
+# 暗色基础面板（半透暗夜圆角底板 + 亮白文字）
 _DARK_BASE: Dict[str, Any] = {
     "is_dark": True,
     "card_bg_rgba": (17, 15, 29, 224),
@@ -99,11 +99,11 @@ _DARK_BASE: Dict[str, Any] = {
         "gpt_5h": "#f472b6",  # 亮樱花粉（5时较亮）
         "gpt_wk": "#be185d",  # 深玫瑰红（周更深）
     },
-    # 暗色热力图：低量深沉 -> 高量明亮发光
+    # 有消耗的四档颜色由浅到深，最高档保留足够亮度以区别于暗底。
     "model_heat_scales": {
-        "gem": ["#0c4a6e", "#0284c7", "#38bdf8", "#bae6fd"],
-        "cla": ["#7c2d12", "#c2410c", "#fb923c", "#fed7aa"],
-        "gpt": ["#831843", "#be185d", "#f472b6", "#fbcfe8"],
+        "gem": ["#c4ecff", "#72d1ff", "#24acef", "#087dd3"],
+        "cla": ["#ffdfbc", "#ffb76d", "#ff8938", "#e55912"],
+        "gpt": ["#ffd4e9", "#ffa0d1", "#fa69ac", "#df297d"],
     },
     "model_tab_bg": {
         "gem": "#0284c7",
@@ -245,7 +245,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）星夜紫韵",
         "card_bg_rgba": (18, 15, 31, 224),
         "card_border_rgba": (167, 139, 250, 82),
-        "all_scale": ["#4c1d95", "#7c3aed", "#a78bfa", "#ddd6fe"],
+        "all_scale": ["#e3dcff", "#c0aaff", "#a183fc", "#8055ef"],
         "all_tab_bg": "#7c3aed",
     },
     "dark_cyber": {
@@ -253,7 +253,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）赛博霓虹",
         "card_bg_rgba": (11, 17, 32, 226),
         "card_border_rgba": (56, 189, 248, 86),
-        "all_scale": ["#1e3a8a", "#4f46e5", "#38bdf8", "#a5f3fc"],
+        "all_scale": ["#b6f6ff", "#79daff", "#529fff", "#4267ef"],
         "all_tab_bg": "#4f46e5",
     },
     "dark_ghost": {
@@ -261,7 +261,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）极简暗透",
         "card_bg_rgba": (14, 14, 22, 142),
         "card_border_rgba": (255, 255, 255, 42),
-        "all_scale": ["#581c87", "#9333ea", "#d8b4fe", "#f5d0fe"],
+        "all_scale": ["#f7dcff", "#e9adff", "#d47bff", "#b34af2"],
         "all_tab_bg": "#9333ea",
     },
     "dark_emerald": {
@@ -269,7 +269,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）黑金翡翠绿",
         "card_bg_rgba": (11, 22, 18, 226),
         "card_border_rgba": (52, 211, 153, 84),
-        "all_scale": ["#065f46", "#10b981", "#34d399", "#a7f3d0"],
+        "all_scale": ["#baf7d8", "#62e6ab", "#22c488", "#059669"],
         "all_tab_bg": "#059669",
     },
     "dark_aurora": {
@@ -277,7 +277,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）极光青蓝",
         "card_bg_rgba": (9, 21, 28, 226),
         "card_border_rgba": (45, 212, 191, 84),
-        "all_scale": ["#115e59", "#0d9488", "#2dd4bf", "#99f6e4"],
+        "all_scale": ["#b5f8ef", "#5ee4db", "#20bdc2", "#058ea0"],
         "all_tab_bg": "#0d9488",
     },
     "dark_amber": {
@@ -285,7 +285,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）黑金熔岩橙",
         "card_bg_rgba": (24, 17, 12, 228),
         "card_border_rgba": (251, 191, 36, 86),
-        "all_scale": ["#78350f", "#d97706", "#fbbf24", "#fef08a"],
+        "all_scale": ["#fff1ac", "#ffd052", "#fba21a", "#e57105"],
         "all_tab_bg": "#d97706",
     },
     "dark_crimson": {
@@ -293,7 +293,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）暗夜绯红",
         "card_bg_rgba": (26, 13, 19, 226),
         "card_border_rgba": (251, 113, 133, 84),
-        "all_scale": ["#881337", "#e11d48", "#fb7185", "#fecdd3"],
+        "all_scale": ["#ffd6dd", "#ff9eac", "#ff647e", "#ed234d"],
         "all_tab_bg": "#e11d48",
     },
     "dark_obsidian": {
@@ -301,7 +301,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "name": "（暗）曜石霜白",
         "card_bg_rgba": (15, 17, 21, 228),
         "card_border_rgba": (226, 232, 240, 72),
-        "all_scale": ["#334155", "#64748b", "#cbd5e1", "#f8fafc"],
+        "all_scale": ["#f8fafc", "#cdd6e2", "#a0aec2", "#74849e"],
         "all_tab_bg": "#475569",
     },
 }

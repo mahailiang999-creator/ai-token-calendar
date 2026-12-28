@@ -272,6 +272,7 @@ class TokenCalendarWidget(QWidget):
         self._hover_tab: Optional[str] = None
         self._drag_offset: Optional[QPoint] = None
         self._is_syncing: bool = False
+        self._sync_notice = ""
 
         self._tooltip = FloatingTooltip()
         self._sync_tooltip_theme()
@@ -319,6 +320,11 @@ class TokenCalendarWidget(QWidget):
         flag = bool(syncing)
         if self._is_syncing != flag:
             self._is_syncing = flag
+            self.update()
+
+    def set_sync_notice(self, text: str) -> None:
+        if self._sync_notice != text:
+            self._sync_notice = text
             self.update()
 
     def set_locked(self, locked: bool) -> None:
@@ -756,14 +762,14 @@ class TokenCalendarWidget(QWidget):
             Qt.AlignLeft | Qt.AlignVCenter,
             title_text,
         )
-        if self._is_syncing:
+        if self._sync_notice:
             title_w = p.fontMetrics().horizontalAdvance(title_text)
             p.setPen(QColor(th["text_muted"]))
             p.setFont(self._make_font(9.5, bold=False))
             p.drawText(
                 QRectF(area.left() + title_w + 6.0 * sc, area.top(), 110.0 * sc, area.height()),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                "· 正在同步额度…",
+                f"· {self._sync_notice}",
             )
 
         p.setFont(self._make_font(11.0, bold=True))

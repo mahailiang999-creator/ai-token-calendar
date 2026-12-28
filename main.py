@@ -5,7 +5,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from config import IS_WINDOWS, load_config, save_config
@@ -55,6 +55,8 @@ class WidgetController(QObject):
         self._local_worker: LocalRefreshWorker | None = None
         self._agy_worker: AgyQuotaWorker | None = None
         self._pending_agy_refresh: bool = False
+        self._pending_manual = False
+        self._retry_needed = False
         self._shutting_down: bool = False
 
         self.widget.tab_changed.connect(self._on_tab_changed)
@@ -100,6 +102,13 @@ class WidgetController(QObject):
         self._agy_retry_timer.setInterval(15000)
         self._agy_retry_timer.timeout.connect(self.trigger_agy_refresh)
 
+        # 仅延迟标题提示，托盘和悬浮详情始终反映实际同步状态。
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._notice_timer.setInterval(10_000)
+        self._notice_timer.timeout.connect(self._show_sync_notice)
+
         self.widget.show()
         # 启动后双线齐发：本地数据秒出，同时异步拉取 agy 额度
         self.trigger_local_refresh()
@@ -107,7 +116,7 @@ class WidgetController(QObject):
 
     def _manual_refresh_all(self) -> None:
         self.trigger_local_refresh(force_sqlite=True)
-        self.trigger_agy_refresh()
+        self.trigger_agy_refresh(manual=True)
 
     def trigger_local_refresh(self, force_sqlite: bool = False) -> None:
         if self._shutting_down or self._local_worker is not None:
@@ -118,16 +127,28 @@ class WidgetController(QObject):
         self._local_worker = worker
         worker.start()
 
-    def trigger_agy_refresh(self) -> None:
+    def _show_sync_notice(self) -> None:
+        self._notice_timer.stop()
+        self.widget.set_sync_notice("正在重新同步…" if self._retry_needed else "正在同步额度…")
+
+    def trigger_agy_refresh(self, *, manual: bool = False) -> None:
         if self._shutting_down:
             return
         if self._agy_worker is not None:
             # 不丢弃请求：标记待补跑，等当前请求完成后立刻再拉一次最新额度
             self._pending_agy_refresh = True
+            if manual:
+                self._pending_manual = True
+                self._show_sync_notice()
             return
         self._pending_agy_refresh = False
         self.widget.set_syncing(True)
         self.tray.set_syncing(True)
+        if manual or self._retry_needed:
+            self._show_sync_notice()
+        else:
+            self.widget.set_sync_notice("")
+            self._notice_timer.start()
         worker = AgyQuotaWorker(self.collector)
         worker.finished_result.connect(self._on_agy_result)
         worker.finished.connect(lambda w=worker: self._on_agy_finished(w))
@@ -147,19 +168,24 @@ class WidgetController(QObject):
 
     def _on_agy_result(self, snap: DashboardSnapshot, ok: bool) -> None:
         self.widget.update_snapshot(snap)
-        if not ok and snap.agy_needs_retry:
+        # 首次失败由采集器静默重试，两次均失败后才提示下一轮重试。
+        self._retry_needed = not ok and snap.agy_needs_retry
+        if self._retry_needed:
             self._agy_retry_timer.start()
         else:
             self._agy_retry_timer.stop()
 
     def _on_agy_finished(self, worker: AgyQuotaWorker) -> None:
+        self._notice_timer.stop()
         if self._agy_worker is worker:
             self._agy_worker = None
         worker.deleteLater()
         if not self._shutting_down and self._pending_agy_refresh:
-            self._pending_agy_refresh = False
-            self.trigger_agy_refresh()
+            manual = self._pending_manual
+            self._pending_manual = False
+            self.trigger_agy_refresh(manual=manual)
         else:
+            self.widget.set_sync_notice("")
             self.widget.set_syncing(False)
             self.tray.set_syncing(False)
 
@@ -186,6 +212,7 @@ class WidgetController(QObject):
         self._local_timer.stop()
         self._quota_timer.stop()
         self._agy_debounce.stop()
+        self._notice_timer.stop()
         self._agy_retry_timer.stop()
         save_config(self.cfg)
         self.tray.tray.hide()

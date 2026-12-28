@@ -152,6 +152,18 @@ class TestFormattersAndCollector(unittest.TestCase):
             self.assertEqual(len(theme["all_scale"]), 4, f"主题 {key} 热力阶梯应为 4 级")
             self.assertEqual(len(theme["card_bg_rgba"]), 4, f"主题 {key} 背景色应为 RGBA")
 
+    def test_heat_scales_get_darker_with_usage(self) -> None:
+        from PySide6.QtGui import QColor
+
+        for key, theme in THEMES.items():
+            scales = {"all": theme["all_scale"], **theme["model_heat_scales"]}
+            for tab, scale in scales.items():
+                with self.subTest(theme=key, tab=tab):
+                    self.assertEqual(len(scale), 4)
+                    levels = [QColor(color).lightness() for color in scale]
+                    for low, high in zip(levels, levels[1:]):
+                        self.assertGreater(low, high)
+
     def test_release_paths_and_assets(self) -> None:
         self.assertEqual(CONFIG_FILE.name, "config.json")
         self.assertEqual(CONFIG_FILE.parent.name, "AITokenCalendar")
